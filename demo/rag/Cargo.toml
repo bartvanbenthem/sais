@@ -1,0 +1,29 @@
+[package]
+name = "sais-kb"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+description = "The RAG demo's company knowledge base: prepare, load, evaluate and ask an AIStack's MCP server"
+
+[[bin]]
+name = "kb"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+arrow-array = "60"
+arrow-cast = "60"
+arrow-schema = "60"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+parquet = "60"
+rand = "0.9"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[dev-dependencies]
+axum = "0.8"

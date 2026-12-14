@@ -1,5 +1,5 @@
 [workspace]
-members = ["operator", "mcp"]
+members = ["operator", "mcp", "demo/rag"]
 resolver = "2"
 
 [workspace.package]

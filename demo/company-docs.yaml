@@ -1,0 +1,52 @@
+# The RAG part of the demo (demo/rag/README.md): company knowledge that only
+# the platform holds, served to OpenCode as MCP tools.
+#
+#   database  a PostgreSQL + pgvector of its own for the company's documents,
+#             apart from dev-assistant (the agent's own notes and memory)
+#   gateway   internal only: the MCP server's embeddings, nothing else
+#   mcp       hybrid search over it; the loader writes it, OpenCode may only
+#             search and fetch
+#
+# The documents are "Redwood Inference"'s, a company that doesn't exist: the
+# engineering part of EnterpriseRAG-Bench (Hugging Face, MIT): runbooks,
+# postmortems, PRs, tickets. No model has seen them, so what OpenCode knows
+# about them comes from here.
+#
+# Uses the same provider key as dev-assistant.yaml (Secret stackit-ai).
+apiVersion: sais.cndev.nl/v1alpha1
+kind: AIStack
+metadata:
+  name: company-docs
+  namespace: demo
+spec:
+  database:
+    instances: 2               # a primary and a standby
+    cpu: 500m
+    memory: 2Gi
+    storage: 10Gi
+  cache:
+    enabled: false             # nothing to cache: the agent calls dev-assistant's gateway
+  gateway:
+    replicas: 1
+    clients: []                # no apps: only the MCP server's own client, for embeddings
+    providers:
+      - name: qwen3-embedding
+        endpoint: https://api.openai-compat.model-serving.eu01.onstackit.cloud/v1
+        upstreamModel: Qwen/Qwen3-VL-Embedding-8B
+        apiKeySecretRef: {name: stackit-ai}
+  mcp:
+    replicas: 1
+    embeddings:
+      model: qwen3-embedding
+      dimensions: 1024         # as dev-assistant: under HNSW's 2000
+    retrieval:
+      ingest: true             # add_document and delete_document, for the loader only
+      textSearchConfig: english
+      topK: 8
+    memoryTools:
+      enabled: false           # the agent's memory is dev-assistant's
+    clients:
+      - name: loader           # demo/rag: kb load
+        tools: [add_document, delete_document, search, fetch]
+      - name: opencode         # read-only: the company's knowledge isn't the agent's to change
+        tools: [search, fetch]

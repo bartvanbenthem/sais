@@ -1,0 +1,55 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "sais": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "SAIS (STACKIT AI Model Serving)",
+      "options": {
+        "baseURL": "https://llm.203.0.113.10.nip.io/v1",
+        "apiKey": "{env:SAIS_API_KEY}"
+      },
+      "models": {
+        "qwen3-vl-235b": {
+          "name": "Qwen3-VL 235B (STACKIT via SAIS)",
+          "tool_call": true,
+          "attachment": true,
+          "limit": { "context": 128000, "output": 16384 }
+        },
+        "gpt-oss-120b": {
+          "name": "gpt-oss 120B (STACKIT via SAIS)",
+          "tool_call": true,
+          "reasoning": true,
+          "limit": { "context": 128000, "output": 16384 }
+        },
+        "qwen3.8-27b": {
+          "name": "Qwen3.8 27B (STACKIT via SAIS)",
+          "tool_call": true,
+          "limit": { "context": 128000, "output": 16384 }
+        },
+        "gpt-oss-20b": {
+          "name": "gpt-oss 20B (STACKIT via SAIS)",
+          "tool_call": true,
+          "limit": { "context": 128000, "output": 8192 }
+        }
+      }
+    }
+  },
+  "model": "sais/qwen3-vl-235b",
+  "small_model": "sais/gpt-oss-20b",
+  "mcp": {
+    "sais-kb": {
+      "type": "remote",
+      "url": "http://localhost:8765/mcp",
+      "headers": { "Authorization": "Bearer {env:SAIS_MCP_KEY}" },
+      "enabled": true
+    },
+    "company-kb": {
+      "type": "remote",
+      "url": "http://localhost:8766/mcp",
+      "headers": { "Authorization": "Bearer {env:SAIS_COMPANY_KB_KEY}" },
+      "enabled": true
+    }
+  },
+  "share": "disabled",
+  "autoupdate": false
+}

@@ -136,6 +136,9 @@ kubectl apply -f deploy/examples/stack.yaml
 kubectl -n demo get aistack support-bot -o wide
 ```
 
+For a full demo (OpenCode on a stack with STACKIT models, an agent knowledge base and RAG over a
+fictional company's documents), see [`demo/opencode/README.md`](demo/opencode/README.md).
+
 When the platform team installs the operators itself, run only the stacks controller, without Helm
 and without cluster-admin: [`deploy/operator-stacks-only.yaml`](deploy/operator-stacks-only.yaml)
 (`--controllers stacks`). It reads the GatewayClass and issuer from an AIPlatform if there is one.
@@ -157,6 +160,7 @@ model of the stack's gateway, which the server calls as its own client, `sais-mc
 | [`operator/`](operator/) | sais-operator: the API ([`src/api/`](operator/src/api/)), the AIPlatform controller ([`src/platform/`](operator/src/platform/): the dependency catalog, Helm), the AIStack controller ([`src/stack/`](operator/src/stack/): one module per part) |
 | [`mcp/`](mcp/README.md) | sais-mcp, the MCP server |
 | [`deploy/`](deploy/) | CRDs (generated), the operator's manifests, examples |
+| [`demo/`](demo/opencode/README.md) | OpenCode on SAIS with STACKIT AI Model Serving, and [RAG over company knowledge](demo/rag/README.md) (`kb`, a Rust CLI) |
 
 The operator uses koprs for everything it does with the API: its controllers (`ControllerBuilder`
 with leader election, health and metrics endpoints, graceful shutdown), server-side apply
@@ -167,7 +171,7 @@ so SAIS doesn't depend on their crates.
 ## Develop
 
 ```sh
-cargo test                                     # unit tests (operator; sais-mcp without a database)
+cargo test                                     # unit tests (operator, demo kb; sais-mcp without a database)
 cargo clippy --all-targets
 cargo run -p sais-operator -- crds > deploy/crds/crds.yaml   # after an API change
 make -C mcp test-db                            # sais-mcp against PostgreSQL with pgvector (podman)

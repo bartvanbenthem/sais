@@ -448,3 +448,4 @@ mod tests {
         assert_eq!(s.spec.database.instances, 2);
     }
 }
+

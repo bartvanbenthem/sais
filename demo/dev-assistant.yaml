@@ -1,0 +1,82 @@
+# The OpenCode demo (demo/opencode/README.md): OpenCode on a developer's
+# workstation as the agentic harness, SAIS as the platform under it, STACKIT AI
+# Model Serving (EU) for the models.
+#
+#   gateway   one OpenAI-compatible endpoint, exposed over HTTPS for the
+#             workstations, to STACKIT's models. The STACKIT token stays in the
+#             platform (Secret stackit-ai); every developer has a key of their own.
+#   database  PostgreSQL + pgvector: the agent's own knowledge base and memory
+#   mcp       the database as MCP tools: a knowledge base (hybrid search:
+#             pgvector + full text) the agent searches and fills, and a memory
+#             per agent
+#
+# The company's knowledge is another stack, company-docs.yaml.
+#
+# Before applying, the provider key, from STACKIT's portal (AI Model Serving >
+# tokens):
+#
+#   kubectl create namespace demo
+#   kubectl -n demo create secret generic stackit-ai --from-literal=apiKey="$STACKIT_AIMODEL_TOKEN"
+apiVersion: sais.cndev.nl/v1alpha1
+kind: AIStack
+metadata:
+  name: dev-assistant
+  namespace: demo
+spec:
+  database:
+    instances: 2               # a primary and a standby
+    cpu: 500m
+    memory: 2Gi
+    storage: 10Gi
+  cache:
+    enabled: false             # OpenCode calls the gateway itself: nothing reads a cache
+  gateway:
+    replicas: 2
+    expose:
+      # <the external gateway's LoadBalancer IP>.nip.io: no DNS record needed.
+      # Apply once, read the IP (demo/opencode/README.md, Setup), set it here
+      # and in opencode.json, and apply again.
+      hostname: llm.203.0.113.10.nip.io
+      loadBalancerSourceRanges: [203.0.113.10/32]   # the developers' (office / VPN) addresses
+    clients:
+      - name: opencode         # a developer's workstation
+        tokensPerMinute: 400000
+        monthlyTokens: 200000000
+    # No retry.perTryTimeout: an agent's streamed answers take minutes.
+    providers:
+      # Chat models with tool calling, what an agent needs
+      - name: qwen3-vl-235b
+        endpoint: https://api.openai-compat.model-serving.eu01.onstackit.cloud/v1
+        upstreamModel: Qwen/Qwen3-VL-235B-A22B-Instruct-FP8
+        apiKeySecretRef: {name: stackit-ai}
+        fallbacks: [gpt-oss-120b]          # both STACKIT, both EU
+      - name: gpt-oss-120b
+        endpoint: https://api.openai-compat.model-serving.eu01.onstackit.cloud/v1
+        upstreamModel: openai/gpt-oss-120b
+        apiKeySecretRef: {name: stackit-ai}
+      - name: qwen3.8-27b
+        endpoint: https://api.openai-compat.model-serving.eu01.onstackit.cloud/v1
+        upstreamModel: Qwen/Qwen3.8-27B
+        apiKeySecretRef: {name: stackit-ai}
+      - name: gpt-oss-20b                  # small and fast: OpenCode's titles and summaries
+        endpoint: https://api.openai-compat.model-serving.eu01.onstackit.cloud/v1
+        upstreamModel: openai/gpt-oss-20b
+        apiKeySecretRef: {name: stackit-ai}
+      # Embeddings for the knowledge base
+      - name: qwen3-embedding
+        endpoint: https://api.openai-compat.model-serving.eu01.onstackit.cloud/v1
+        upstreamModel: Qwen/Qwen3-VL-Embedding-8B
+        apiKeySecretRef: {name: stackit-ai}
+  mcp:
+    replicas: 1
+    embeddings:
+      model: qwen3-embedding
+      dimensions: 1024         # Qwen3-VL-Embedding-8B is 4096; 1024 keeps it under HNSW's 2000
+    retrieval:
+      ingest: true             # add_document and delete_document: the agent fills it
+      textSearchConfig: english
+    memoryTools:
+      scope: client
+      retentionDays: 180
+    clients:
+      - name: opencode
