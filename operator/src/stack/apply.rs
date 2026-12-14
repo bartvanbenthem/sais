@@ -111,18 +111,30 @@ impl Applier {
         self.gc_kind::<ServiceAccount>().await?;
         self.gc_kind::<Deployment>().await?;
         self.gc_kind::<PodDisruptionBudget>().await?;
-        macro_rules! gc_external {
-            ($($k:ty),*) => {$(
-                if crds.has(<$k>::CRD) {
-                    self.gc_kind::<$k>().await?;
-                }
-            )*};
+        self.gc_external::<PgCluster>(crds).await?;
+        self.gc_external::<PgDatabase>(crds).await?;
+        self.gc_external::<ValkeyCluster>(crds).await?;
+        self.gc_external::<LLMInferenceService>(crds).await?;
+        self.gc_external::<Gateway>(crds).await?;
+        self.gc_external::<BackendTLSPolicy>(crds).await?;
+        self.gc_external::<EnvoyProxy>(crds).await?;
+        self.gc_external::<ClientTrafficPolicy>(crds).await?;
+        self.gc_external::<BackendTrafficPolicy>(crds).await?;
+        self.gc_external::<SecurityPolicy>(crds).await?;
+        self.gc_external::<EgBackend>(crds).await?;
+        self.gc_external::<AIGatewayRoute>(crds).await?;
+        self.gc_external::<AIServiceBackend>(crds).await?;
+        self.gc_external::<BackendSecurityPolicy>(crds).await?;
+        self.gc_external::<Certificate>(crds).await?;
+        self.gc_external::<PodMonitor>(crds).await?;
+        Ok(())
+    }
+
+    /// gc_kind for a third-party kind, when its CRD is installed.
+    async fn gc_external<K: NamespacedResource + External>(&self, crds: &Crds) -> Result<()> {
+        if crds.has(K::CRD) {
+            self.gc_kind::<K>().await?;
         }
-        gc_external!(
-            PgCluster, PgDatabase, ValkeyCluster, LLMInferenceService, Gateway, BackendTLSPolicy, EnvoyProxy,
-            ClientTrafficPolicy, BackendTrafficPolicy, SecurityPolicy, EgBackend, AIGatewayRoute, AIServiceBackend,
-            BackendSecurityPolicy, Certificate, PodMonitor
-        );
         Ok(())
     }
 

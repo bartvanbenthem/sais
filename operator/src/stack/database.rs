@@ -13,7 +13,12 @@ use super::apply::{Applier, STACK_LABEL};
 use crate::api::AIStack;
 use crate::error::Result;
 use crate::external::{External, PgCluster, PgDatabase, PodMonitor};
-use crate::util::{Crds, cores_ceil, first_problem, mebibytes};
+use crate::util::{Crds, condition_true, cores_ceil, first_problem, mebibytes};
+
+/// The port PostgreSQL serves on.
+pub const PORT: u16 = 5432;
+/// The application's database, and its owner role.
+pub const APP: &str = "app";
 
 pub fn cluster(stack: &str) -> String {
     format!("{stack}-db")
@@ -47,8 +52,8 @@ pub async fn reconcile(ap: &mut Applier, cr: &AIStack, crds: &Crds) -> Result<Pa
     }
     let db = json!({
         "cluster": {"name": name},
-        "name": "app",
-        "owner": "app",
+        "name": APP,
+        "owner": APP,
         "ensure": "present",
         // Deleting the stack deletes the Cluster, and its data, anyway; the
         // database itself is never dropped from under a running cluster.
@@ -70,7 +75,7 @@ pub async fn reconcile(ap: &mut Applier, cr: &AIStack, crds: &Crds) -> Result<Pa
 
 fn cluster_part(status: &Value, instances: i32) -> Part {
     let ready = status["readyInstances"].as_i64().unwrap_or(0);
-    if crate::util::condition_true(status, "Ready") {
+    if condition_true(status, "Ready") {
         return Part::ready(format!("PostgreSQL ready, {ready}/{instances} instance(s)"));
     }
     let phase = status["phase"].as_str().unwrap_or("creating");
@@ -114,7 +119,7 @@ fn cluster_spec(cr: &AIStack, stack: &str) -> Value {
             "topologyKey": "kubernetes.io/hostname",
         },
         "postgresql": {"parameters": parameters},
-        "bootstrap": {"initdb": {"database": "app", "owner": "app"}},
+        "bootstrap": {"initdb": {"database": APP, "owner": APP}},
     })
 }
 

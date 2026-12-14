@@ -11,9 +11,9 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Told the outcome (ok, error) and duration of each call to the model.
 pub type Observe = Box<dyn Fn(&str, Duration) + Send + Sync>;
 
-/// Turns texts into vectors.
+/// Turns texts into vectors, one per text, in order.
 pub trait Embedder: Send + Sync {
-    fn embed<'a>(&'a self, texts: &'a [String]) -> BoxFuture<'a, Result<Vec<Vec<f32>>, String>>;
+    fn embed(&self, texts: Vec<String>) -> BoxFuture<'_, Result<Vec<Vec<f32>>, String>>;
 }
 
 /// Calls an OpenAI-compatible /embeddings endpoint: the AIStack's
@@ -32,9 +32,30 @@ pub struct OpenAiEmbedder {
 /// What the server sends in one request at most.
 const MAX_BATCH: usize = 64;
 
+/// How long one request to the model may take.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How much of a failed response's body goes into the error.
+const MAX_ERROR_BODY: usize = 300;
+
+/// The model's answer: a vector per input text, by its index.
+#[derive(Deserialize)]
+struct EmbeddingsResponse {
+    #[serde(default)]
+    data: Vec<EmbeddingItem>,
+}
+
+#[derive(Deserialize)]
+struct EmbeddingItem {
+    #[serde(default)]
+    index: i64,
+    #[serde(default)]
+    embedding: Vec<f32>,
+}
+
 impl OpenAiEmbedder {
     pub fn new(base_url: String, api_key: String, model: String, dimensions: i64) -> Self {
-        let http = reqwest::Client::builder().timeout(Duration::from_secs(60)).build().expect("HTTP client");
+        let http = reqwest::Client::builder().timeout(REQUEST_TIMEOUT).build().expect("HTTP client");
         OpenAiEmbedder { base_url, api_key, model, dimensions, http, observe: None }
     }
 
@@ -52,52 +73,46 @@ impl OpenAiEmbedder {
         if self.dimensions > 0 {
             body["dimensions"] = json!(self.dimensions);
         }
-        let mut req = self.http.post(format!("{}/embeddings", self.base_url.trim_end_matches('/'))).json(&body);
+        let mut request = self.http.post(format!("{}/embeddings", self.base_url.trim_end_matches('/'))).json(&body);
         if !self.api_key.is_empty() {
-            req = req.bearer_auth(&self.api_key);
+            request = request.bearer_auth(&self.api_key);
         }
-        let resp = req.send().await.map_err(|e| format!("embeddings: {e}"))?;
-        let status = resp.status();
-        let payload = resp.bytes().await.map_err(|e| format!("embeddings: {e}"))?;
+        let response = request.send().await.map_err(|e| format!("embeddings: {e}"))?;
+        let status = response.status();
+        let payload = response.bytes().await.map_err(|e| format!("embeddings: {e}"))?;
         if status != reqwest::StatusCode::OK {
             return Err(format!("embeddings: model {} answered {}: {}", self.model, status.as_u16(),
-                truncate(&String::from_utf8_lossy(&payload), 300)));
+                truncate(&String::from_utf8_lossy(&payload), MAX_ERROR_BODY)));
         }
-        #[derive(Deserialize)]
-        struct Item {
-            #[serde(default)]
-            index: i64,
-            #[serde(default)]
-            embedding: Vec<f32>,
-        }
-        #[derive(Deserialize)]
-        struct Response {
-            #[serde(default)]
-            data: Vec<Item>,
-        }
-        let parsed: Response = serde_json::from_slice(&payload).map_err(|e| format!("embeddings: {e}"))?;
-        if parsed.data.len() != texts.len() {
-            return Err(format!("embeddings: {} vectors for {} texts", parsed.data.len(), texts.len()));
-        }
-        let mut vecs = vec![vec![]; texts.len()];
-        for d in parsed.data {
-            if d.index < 0 || d.index as usize >= texts.len() || d.embedding.is_empty() {
-                return Err("embeddings: a vector without a valid index".into());
-            }
-            vecs[d.index as usize] = d.embedding;
-        }
-        Ok(vecs)
+        let parsed: EmbeddingsResponse = serde_json::from_slice(&payload).map_err(|e| format!("embeddings: {e}"))?;
+        in_input_order(parsed.data, texts.len())
     }
 }
 
+/// The vectors ordered by their index (some servers answer out of order),
+/// checking there is exactly one valid vector per text.
+fn in_input_order(items: Vec<EmbeddingItem>, texts: usize) -> Result<Vec<Vec<f32>>, String> {
+    if items.len() != texts {
+        return Err(format!("embeddings: {} vectors for {texts} texts", items.len()));
+    }
+    let mut vectors = vec![vec![]; texts];
+    for item in items {
+        if item.index < 0 || item.index as usize >= texts || item.embedding.is_empty() {
+            return Err("embeddings: a vector without a valid index".into());
+        }
+        vectors[item.index as usize] = item.embedding;
+    }
+    Ok(vectors)
+}
+
 impl Embedder for OpenAiEmbedder {
-    fn embed<'a>(&'a self, texts: &'a [String]) -> BoxFuture<'a, Result<Vec<Vec<f32>>, String>> {
+    fn embed(&self, texts: Vec<String>) -> BoxFuture<'_, Result<Vec<Vec<f32>>, String>> {
         Box::pin(async move {
-            let mut out = Vec::with_capacity(texts.len());
+            let mut vectors = Vec::with_capacity(texts.len());
             for batch in texts.chunks(MAX_BATCH) {
-                out.extend(self.embed_batch(batch).await?);
+                vectors.extend(self.embed_batch(batch).await?);
             }
-            Ok(out)
+            Ok(vectors)
         })
     }
 }
@@ -147,14 +162,14 @@ mod tests {
         let o = outcomes.clone();
         let mut e = OpenAiEmbedder::new(url, "k".into(), "m".into(), 2);
         e.observe = Some(Box::new(move |outcome, _| o.lock().unwrap().push(outcome.into())));
-        let vecs = e.embed(&["a".into(), "b".into()]).await.unwrap();
+        let vecs = e.embed(vec!["a".into(), "b".into()]).await.unwrap();
         assert_eq!(vecs, vec![vec![1.0, 0.0], vec![0.0, 1.0]]);
         {
             let got = got.lock().unwrap();
             assert!(got["dimensions"] == 2 && got["encoding_format"] == "float", "request {got}");
         }
         e.model = "broken".into();
-        let err = e.embed(&["a".into()]).await.unwrap_err();
+        let err = e.embed(vec!["a".into()]).await.unwrap_err();
         assert!(err.contains("answered 404"), "error {err}");
         assert_eq!(*outcomes.lock().unwrap(), ["ok", "error"]);
     }

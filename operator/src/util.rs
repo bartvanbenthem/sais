@@ -83,11 +83,16 @@ pub fn condition_true(status: &Value, type_: &str) -> bool {
 
 /// The message of the first condition that isn't True (other than `skip`).
 pub fn first_problem(status: &Value, skip: &str) -> Option<String> {
-    status["conditions"].as_array()?.iter().find_map(|c| {
-        (c["status"] != "True" && c["type"] != skip)
-            .then(|| c["message"].as_str().filter(|m| !m.is_empty()).map(|m| format!("{}: {m}", c["type"].as_str().unwrap_or(""))))
-            .flatten()
-    })
+    for condition in status["conditions"].as_array()? {
+        if condition["status"] == "True" || condition["type"] == skip {
+            continue;
+        }
+        let message = condition["message"].as_str().unwrap_or("");
+        if !message.is_empty() {
+            return Some(format!("{}: {message}", condition["type"].as_str().unwrap_or("")));
+        }
+    }
+    None
 }
 
 /// Memory in MiB from a quantity (Mi, Gi, M, G or bytes).

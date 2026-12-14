@@ -16,6 +16,7 @@ mod platform;
 mod stack;
 mod util;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -99,6 +100,19 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
+/// How long one AIPlatform reconcile may take: Helm installs take minutes.
+const PLATFORM_RECONCILE_TIMEOUT: Duration = Duration::from_secs(3600);
+/// How long one AIStack reconcile may take.
+const STACK_RECONCILE_TIMEOUT: Duration = Duration::from_secs(300);
+/// The label on every object the operator creates.
+const MANAGED_SELECTOR: &str = "app.kubernetes.io/managed-by=sais-operator";
+
+impl RunArgs {
+    fn runs(&self, controller: Controller) -> bool {
+        self.controllers.contains(&controller)
+    }
+}
+
 async fn run(args: RunArgs) -> anyhow::Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,kube=warn".into());
     if args.log_json {
@@ -113,52 +127,57 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
         helm: Helm::new(args.helm.clone(), Duration::from_secs(args.helm_timeout_seconds)),
         mcp_image: args.mcp_image.clone(),
     });
-    let platform = args.controllers.contains(&Controller::Platform);
-    let stacks = args.controllers.contains(&Controller::Stacks);
-    if !platform && !stacks {
+    if !args.runs(Controller::Platform) && !args.runs(Controller::Stacks) {
         anyhow::bail!("--controllers: name platform, stacks or both");
     }
+    tokio::try_join!(
+        run_platform(args.clone(), client.clone(), ctx.clone()),
+        run_stacks(args.clone(), client.clone(), ctx.clone()),
+    )?;
+    Ok(())
+}
 
-    // The health and metrics servers go with the stacks controller when it
-    // runs, else with the platform controller.
-    let platform_run = async {
-        if !platform {
-            return Ok(());
-        }
-        let mut b = ControllerBuilder::new(Api::<AIPlatform>::all(client.clone()))
-            .graceful_shutdown()
-            // One Helm operation at a time, and installs take minutes.
-            .concurrency(1)
-            .reconcile_timeout(Duration::from_secs(3600));
-        if !stacks {
-            b = b.health_port(args.health_port).metrics_port(args.metrics_port);
-        }
-        if let Some(ns) = &args.leader_election_namespace {
-            b = b.leader_election(ns.clone(), "sais-operator-platform");
-        }
-        b.run(platform::PlatformReconciler, ctx.clone()).await
-    };
-    let stacks_run = async {
-        if !stacks {
-            return Ok(());
-        }
-        let owned = || watcher::Config::default().labels("app.kubernetes.io/managed-by=sais-operator");
-        let mut b = ControllerBuilder::new(Api::<AIStack>::all(client.clone()))
-            .graceful_shutdown()
-            .health_port(args.health_port)
-            .metrics_port(args.metrics_port)
-            .reconcile_timeout(Duration::from_secs(300))
-            // Core kinds only: watching a third-party kind whose CRD isn't
-            // installed fails. Those are polled through the requeue.
-            .owns(Api::<Secret>::all(client.clone()), owned())
-            .owns(Api::<ConfigMap>::all(client.clone()), owned())
-            .owns(Api::<Service>::all(client.clone()), owned())
-            .owns(Api::<Deployment>::all(client.clone()), owned());
-        if let Some(ns) = &args.leader_election_namespace {
-            b = b.leader_election(ns.clone(), "sais-operator-stacks");
-        }
-        b.run(stack::StackReconciler, ctx.clone()).await
-    };
-    tokio::try_join!(platform_run, stacks_run)?;
+/// The AIPlatform controller, when asked for. The health and metrics
+/// servers go with the stacks controller when it runs, else with this one.
+async fn run_platform(args: RunArgs, client: Client, ctx: Arc<Context<Shared>>) -> anyhow::Result<()> {
+    if !args.runs(Controller::Platform) {
+        return Ok(());
+    }
+    let mut builder = ControllerBuilder::new(Api::<AIPlatform>::all(client))
+        .graceful_shutdown()
+        // One Helm operation at a time, and installs take minutes.
+        .concurrency(1)
+        .reconcile_timeout(PLATFORM_RECONCILE_TIMEOUT);
+    if !args.runs(Controller::Stacks) {
+        builder = builder.health_port(args.health_port).metrics_port(args.metrics_port);
+    }
+    if let Some(ns) = &args.leader_election_namespace {
+        builder = builder.leader_election(ns.clone(), "sais-operator-platform");
+    }
+    builder.run(platform::PlatformReconciler, ctx).await?;
+    Ok(())
+}
+
+/// The AIStack controller, when asked for, with the health and metrics servers.
+async fn run_stacks(args: RunArgs, client: Client, ctx: Arc<Context<Shared>>) -> anyhow::Result<()> {
+    if !args.runs(Controller::Stacks) {
+        return Ok(());
+    }
+    let owned = || watcher::Config::default().labels(MANAGED_SELECTOR);
+    let mut builder = ControllerBuilder::new(Api::<AIStack>::all(client.clone()))
+        .graceful_shutdown()
+        .health_port(args.health_port)
+        .metrics_port(args.metrics_port)
+        .reconcile_timeout(STACK_RECONCILE_TIMEOUT)
+        // Core kinds only: watching a third-party kind whose CRD isn't
+        // installed fails. Those are polled through the requeue.
+        .owns(Api::<Secret>::all(client.clone()), owned())
+        .owns(Api::<ConfigMap>::all(client.clone()), owned())
+        .owns(Api::<Service>::all(client.clone()), owned())
+        .owns(Api::<Deployment>::all(client), owned());
+    if let Some(ns) = &args.leader_election_namespace {
+        builder = builder.leader_election(ns.clone(), "sais-operator-stacks");
+    }
+    builder.run(stack::StackReconciler, ctx).await?;
     Ok(())
 }

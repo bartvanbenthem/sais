@@ -49,13 +49,13 @@ impl WordEmbedder {
 }
 
 impl Embedder for WordEmbedder {
-    fn embed<'a>(&'a self, texts: &'a [String]) -> BoxFuture<'a, std::result::Result<Vec<Vec<f32>>, String>> {
+    fn embed(&self, texts: Vec<String>) -> BoxFuture<'_, std::result::Result<Vec<Vec<f32>>, String>> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if self.fail.load(Ordering::SeqCst) {
                 return Err("model down".into());
             }
-            Ok(self.vectors(texts))
+            Ok(self.vectors(&texts))
         })
     }
 }
@@ -150,11 +150,11 @@ async fn hybrid_search() {
         doc("Returns", "kb/returns.md", "Return the product in its original box for a refund.", json!({"team": "support"})),
     ];
     for d in &docs {
-        let (_, embedded) = s.add_document(d).await.unwrap();
+        let Stored { embedded, .. } = s.add_document(d.clone()).await.unwrap();
         assert!(embedded, "add {}: not embedded", d.title);
     }
 
-    let (hits, warning) = s.search("how do I get a refund", 2, &Map::new()).await.unwrap();
+    let Ranked { hits, warning } = s.search("how do I get a refund".into(), 2, Map::new()).await.unwrap();
     assert_eq!(warning, "");
     assert!(hits.len() == 2 && hits[0].title == "Refunds", "hits {hits:?}, want Refunds first of 2");
     for h in &hits {
@@ -163,22 +163,22 @@ async fn hybrid_search() {
     }
 
     // Metadata filter.
-    let (hits, _) = s.search("refund ship days", 5, &filter(json!({"team": "logistics"}))).await.unwrap();
+    let Ranked { hits, .. } = s.search("refund ship days".into(), 5, filter(json!({"team": "logistics"}))).await.unwrap();
     assert!(hits.len() == 1 && hits[0].title == "Shipping", "filtered hits {hits:?}");
 
     // Text alone still finds an exact term when the model is down.
     e.fail.store(true, Ordering::SeqCst);
-    let (hits, warning) = s.search("Amsterdam", 3, &Map::new()).await.unwrap();
+    let Ranked { hits, warning } = s.search("Amsterdam".into(), 3, Map::new()).await.unwrap();
     assert!(warning.contains("full-text results only") && hits.len() == 1 && hits[0].title == "Shipping",
         "text fallback: {hits:?} {warning:?}");
     e.fail.store(false, Ordering::SeqCst);
 
     // Fetch and delete.
-    let d = s.fetch(&hits[0].id).await.unwrap().expect("fetched");
+    let d = s.fetch(hits[0].id.clone()).await.unwrap().expect("fetched");
     assert!(d.content == docs[1].content && !d.truncated, "fetch: {d:?}");
-    assert_eq!(s.fetch("not-a-number").await.unwrap(), None, "fetch of a bad id");
-    assert!(s.delete_document(&hits[0].id).await.unwrap(), "delete");
-    assert!(!s.delete_document(&hits[0].id).await.unwrap(), "deleted twice");
+    assert_eq!(s.fetch("not-a-number".into()).await.unwrap(), None, "fetch of a bad id");
+    assert!(s.delete_document(hits[0].id.clone()).await.unwrap(), "delete");
+    assert!(!s.delete_document(hits[0].id.clone()).await.unwrap(), "deleted twice");
     s.done().await;
 }
 
@@ -188,8 +188,8 @@ async fn snippet_and_indexes() {
     let s = new_test_store(&url, "t_snippet_and_indexes", |c| c.retrieval.text_search_config = "english".into(), word_embedder(32)).await;
     must_prepare(&s).await;
     let long = "kubernetes operators reconcile state. ".repeat(100);
-    s.add_document(&Document { title: "Operators".into(), content: long, ..Default::default() }).await.unwrap();
-    let (hits, _) = s.search("operator reconciling", 3, &Map::new()).await.unwrap();
+    s.add_document(Document { title: "Operators".into(), content: long, ..Default::default() }).await.unwrap();
+    let Ranked { hits, .. } = s.search("operator reconciling".into(), 3, Map::new()).await.unwrap();
     assert!(hits.len() == 1 && hits[0].truncated && hits[0].content.len() == SNIPPET as usize, "hits {hits:?}");
     // The full-text index is the one the query's expression uses.
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_indexes WHERE schemaname = $1 AND indexname IN \
@@ -212,25 +212,25 @@ async fn memory_scopes() {
     let mut s = new_test_store(&url, "t_memory_scopes", |_| {}, word_embedder(64)).await;
     must_prepare(&s).await;
 
-    let (id_a, _) = s.remember("agent-a", "The customer Acme prefers invoices in euros.", &["customer:acme".into(), "preference".into()]).await.unwrap();
-    s.remember("agent-a", "Deploys happen on Tuesdays.", &[]).await.unwrap();
-    s.remember("agent-b", "Acme's contact is Jo.", &["customer:acme".into()]).await.unwrap();
+    let Stored { id: id_a, .. } = s.remember("agent-a".into(), "The customer Acme prefers invoices in euros.".into(), vec!["customer:acme".into(), "preference".into()]).await.unwrap();
+    s.remember("agent-a".into(), "Deploys happen on Tuesdays.".into(), vec![]).await.unwrap();
+    s.remember("agent-b".into(), "Acme's contact is Jo.".into(), vec!["customer:acme".into()]).await.unwrap();
 
-    let (got, _) = s.recall("agent-a", "which currency does acme want", 5, &[]).await.unwrap();
+    let Ranked { hits: got, .. } = s.recall("agent-a".into(), "which currency does acme want".into(), 5, vec![]).await.unwrap();
     assert!(!got.is_empty() && got[0].id == id_a && got[0].client.is_empty(), "recall: {got:?}");
     assert!(got.iter().all(|m| !m.content.contains("Jo")), "agent-a recalled agent-b's memory: {got:?}");
     // By tag, and the most recent without a query.
-    let (got, _) = s.recall("agent-a", "", 5, &["preference".into()]).await.unwrap();
+    let Ranked { hits: got, .. } = s.recall("agent-a".into(), "".into(), 5, vec!["preference".into()]).await.unwrap();
     assert!(got.len() == 1 && got[0].id == id_a, "by tag: {got:?}");
-    let (got, _) = s.recall("agent-a", "", 1, &[]).await.unwrap();
+    let Ranked { hits: got, .. } = s.recall("agent-a".into(), "".into(), 1, vec![]).await.unwrap();
     assert!(got.len() == 1 && got[0].content == "Deploys happen on Tuesdays.", "most recent: {got:?}");
     // agent-b can't forget agent-a's memory.
-    assert!(!s.forget("agent-b", id_a).await.unwrap(), "agent-b forgot agent-a's memory");
-    assert!(s.forget("agent-a", id_a).await.unwrap(), "forget");
+    assert!(!s.forget("agent-b".into(), id_a).await.unwrap(), "agent-b forgot agent-a's memory");
+    assert!(s.forget("agent-a".into(), id_a).await.unwrap(), "forget");
 
     // Shared: everyone's, with who wrote it.
     s.cfg.memory.scope = SCOPE_SHARED.into();
-    let (got, _) = s.recall("agent-a", "acme", 5, &[]).await.unwrap();
+    let Ranked { hits: got, .. } = s.recall("agent-a".into(), "acme".into(), 5, vec![]).await.unwrap();
     assert!(!got.is_empty() && got[0].client == "agent-b" && got[0].content.contains("Jo"), "shared recall: {got:?}");
     s.done().await;
 }
@@ -243,9 +243,9 @@ async fn backfill_and_expire() {
     must_prepare(&s).await;
 
     e.fail.store(true, Ordering::SeqCst);
-    let (_, embedded) = s.add_document(&Document { content: "stored while the model was down".into(), ..Default::default() }).await.unwrap();
+    let Stored { embedded, .. } = s.add_document(Document { content: "stored while the model was down".into(), ..Default::default() }).await.unwrap();
     assert!(!embedded, "add: embedded");
-    let (_, embedded) = s.remember("agent-a", "remembered while the model was down", &[]).await.unwrap();
+    let Stored { embedded, .. } = s.remember("agent-a".into(), "remembered while the model was down".into(), vec![]).await.unwrap();
     assert!(!embedded, "remember: embedded");
     assert!(s.backfill(10).await.is_err(), "backfill with the model down: want an error");
     e.fail.store(false, Ordering::SeqCst);
@@ -253,7 +253,7 @@ async fn backfill_and_expire() {
     assert_eq!(s.backfill(10).await.unwrap(), 0, "second backfill");
 
     sqlx::query(&format!("UPDATE {} SET created_at = now() - interval '40 days'", s.mems.name)).execute(&s.pool).await.unwrap();
-    s.remember("agent-a", "recent", &[]).await.unwrap();
+    s.remember("agent-a".into(), "recent".into(), vec![]).await.unwrap();
     assert_eq!(s.expire().await.unwrap(), 1, "expire");
     s.done().await;
 }
@@ -267,13 +267,13 @@ async fn text_only() {
         c.retrieval.mode = MODE_TEXT.into();
     }, e.clone()).await;
     must_prepare(&s).await;
-    let (_, embedded) = s.add_document(&Document { title: "Backups".into(), content: "Barman archives WAL to object storage.".into(),
+    let Stored { embedded, .. } = s.add_document(Document { title: "Backups".into(), content: "Barman archives WAL to object storage.".into(),
         ..Default::default() }).await.unwrap();
     assert!(!embedded, "add: embedded without a model");
-    let (hits, _) = s.search("barman", 3, &Map::new()).await.unwrap();
+    let Ranked { hits, .. } = s.search("barman".into(), 3, Map::new()).await.unwrap();
     assert_eq!(hits.len(), 1, "hits {hits:?}");
-    s.remember("agent-a", "text only memory", &[]).await.unwrap();
-    let (got, _) = s.recall("agent-a", "memory", 3, &[]).await.unwrap();
+    s.remember("agent-a".into(), "text only memory".into(), vec![]).await.unwrap();
+    let Ranked { hits: got, .. } = s.recall("agent-a".into(), "memory".into(), 3, vec![]).await.unwrap();
     assert_eq!(got.len(), 1, "recall {got:?}");
     assert_eq!(e.calls.load(Ordering::SeqCst), 0, "the embedder was called without a model");
     // No vector columns at all.
@@ -309,11 +309,11 @@ async fn own_table() {
         c.memory.enabled = false;
     }, e.clone()).await;
     must_prepare(&s).await;
-    let (hits, _) = s.search("how many vacation days", 1, &filter(json!({"lang": "en"}))).await.unwrap();
+    let Ranked { hits, .. } = s.search("how many vacation days".into(), 1, filter(json!({"lang": "en"}))).await.unwrap();
     assert!(hits.len() == 1 && hits[0].source == "https://wiki/0" && hits[0].title.is_empty(), "hits {hits:?}");
-    let d = s.fetch(&hits[0].id).await.unwrap().expect("fetch by uuid");
+    let d = s.fetch(hits[0].id.clone()).await.unwrap().expect("fetch by uuid");
     assert!(d.content.starts_with("Employees"), "fetch by uuid: {d:?}");
-    assert_eq!(s.fetch("42").await.unwrap(), None, "fetch of a non-uuid");
+    assert_eq!(s.fetch("42".into()).await.unwrap(), None, "fetch of a non-uuid");
     // Its table is read, never written: no indexes of the server's on it.
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_indexes WHERE schemaname = 'kb_own' AND indexname <> 'chunks_pkey'")
         .fetch_one(&mut conn).await.unwrap();
@@ -376,11 +376,11 @@ async fn read_only_replica() {
     must_prepare(&s).await;
     // As a standby site's database reports itself.
     s.set_read_only(true);
-    let err = s.remember("agent-a", "x", &[]).await.unwrap_err();
+    let err = s.remember("agent-a".into(), "x".into(), vec![]).await.unwrap_err();
     assert!(err.is::<ReadOnly>(), "remember on a replica: {err}");
-    let err = s.add_document(&Document { content: "x".into(), ..Default::default() }).await.unwrap_err();
+    let err = s.add_document(Document { content: "x".into(), ..Default::default() }).await.unwrap_err();
     assert!(err.is::<ReadOnly>(), "add on a replica: {err}");
-    s.search("x", 1, &Map::new()).await.unwrap();
+    s.search("x".into(), 1, Map::new()).await.unwrap();
     assert_eq!(s.backfill(10).await.unwrap(), 0, "backfill on a replica");
     // It doesn't create tables, it waits for them.
     must_prepare(&s).await;

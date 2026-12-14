@@ -49,39 +49,7 @@ pub async fn reconcile(ap: &mut Applier, cr: &AIStack, crds: &Crds) -> Result<Mo
     let monitoring = cr.spec.monitoring.enabled && crds.has(PodMonitor::CRD);
     let mut statuses = Vec::new();
     for m in models {
-        let obj = object(&ap.stack, &m.name);
-        let mut service_account = None;
-        if let Some(r) = &m.token_secret_ref {
-            // KServe hands the model download the HF_TOKEN of the Secrets the
-            // server's ServiceAccount lists: a copy under that key.
-            let source = ap.secret_data(&r.name).await?;
-            let key = r.key.clone().unwrap_or_else(|| "HF_TOKEN".into());
-            let Some(token) = source.get(&key) else {
-                statuses.push(ModelStatus { name: m.name.clone(), ready: false,
-                    message: format!("Secret {} has no key {key} (tokenSecretRef)", r.name) });
-                continue;
-            };
-            let token_secret = format!("{obj}-model-token");
-            ap.apply_secret(&token_secret, BTreeMap::from([("HF_TOKEN".into(), token.clone())])).await?;
-            let sa = ServiceAccount {
-                metadata: ap.meta(&format!("{obj}-model")),
-                secrets: Some(vec![ObjectReference { name: Some(token_secret.clone()), ..Default::default() }]),
-                image_pull_secrets: None::<Vec<LocalObjectReference>>,
-                ..Default::default()
-            };
-            service_account = ap.apply(sa).await?.metadata.name;
-        }
-        let applied = ap.apply(LLMInferenceService::new(ap.meta(&obj), server_spec(m, &ap.stack, service_account.as_deref()))).await?;
-        if monitoring {
-            ap.apply(PodMonitor::new(ap.meta_with(&format!("{obj}-vllm"), &cr.spec.monitoring.pod_monitor_labels), monitor(&obj))).await?;
-        }
-        let ready = condition_true(&applied.status, "Ready") || (m.replicas == 0 && !applied.status.is_null());
-        let message = if ready {
-            if m.replicas == 0 { "stopped (no replicas)".into() } else { format!("serving {}", m.uri) }
-        } else {
-            first_problem(&applied.status, "Ready").unwrap_or_else(|| "waiting for KServe (downloading and loading the model)".into())
-        };
-        statuses.push(ModelStatus { name: m.name.clone(), ready, message });
+        statuses.push(reconcile_model(ap, cr, m, monitoring).await?);
     }
     let waiting: Vec<String> = statuses.iter().filter(|s| !s.ready).map(|s| format!("{}: {}", s.name, s.message)).collect();
     let part = if waiting.is_empty() {
@@ -90,6 +58,59 @@ pub async fn reconcile(ap: &mut Applier, cr: &AIStack, crds: &Crds) -> Result<Mo
         Part::waiting(waiting.join("; "))
     };
     Ok(Models { part, statuses })
+}
+
+/// What a model's download token comes to.
+enum Token {
+    /// The model needs none.
+    None,
+    /// The server's ServiceAccount, listing the token's Secret.
+    ServiceAccount(String),
+    /// The token isn't where tokenSecretRef says.
+    Missing(String),
+}
+
+/// One model's server, and how it is doing.
+async fn reconcile_model(ap: &mut Applier, cr: &AIStack, m: &ModelSpec, monitoring: bool) -> Result<ModelStatus> {
+    let obj = object(&ap.stack, &m.name);
+    let service_account = match model_token(ap, m, &obj).await? {
+        Token::None => None,
+        Token::ServiceAccount(name) => Some(name),
+        Token::Missing(message) => return Ok(ModelStatus { name: m.name.clone(), ready: false, message }),
+    };
+    let applied = ap.apply(LLMInferenceService::new(ap.meta(&obj), server_spec(m, &ap.stack, service_account.as_deref()))).await?;
+    if monitoring {
+        ap.apply(PodMonitor::new(ap.meta_with(&format!("{obj}-vllm"), &cr.spec.monitoring.pod_monitor_labels), monitor(&obj))).await?;
+    }
+    let ready = condition_true(&applied.status, "Ready") || (m.replicas == 0 && !applied.status.is_null());
+    let message = if ready {
+        if m.replicas == 0 { "stopped (no replicas)".into() } else { format!("serving {}", m.uri) }
+    } else {
+        first_problem(&applied.status, "Ready").unwrap_or_else(|| "waiting for KServe (downloading and loading the model)".into())
+    };
+    Ok(ModelStatus { name: m.name.clone(), ready, message })
+}
+
+/// KServe hands the model download the HF_TOKEN of the Secrets the
+/// server's ServiceAccount lists: a copy of the token under that key, and
+/// the ServiceAccount.
+async fn model_token(ap: &mut Applier, m: &ModelSpec, obj: &str) -> Result<Token> {
+    let Some(r) = &m.token_secret_ref else { return Ok(Token::None) };
+    let source = ap.secret_data(&r.name).await?;
+    let key = r.key.clone().unwrap_or_else(|| "HF_TOKEN".into());
+    let Some(token) = source.get(&key) else {
+        return Ok(Token::Missing(format!("Secret {} has no key {key} (tokenSecretRef)", r.name)));
+    };
+    let token_secret = format!("{obj}-model-token");
+    ap.apply_secret(&token_secret, BTreeMap::from([("HF_TOKEN".into(), token.clone())])).await?;
+    let sa = ServiceAccount {
+        metadata: ap.meta(&format!("{obj}-model")),
+        secrets: Some(vec![ObjectReference { name: Some(token_secret), ..Default::default() }]),
+        image_pull_secrets: None::<Vec<LocalObjectReference>>,
+        ..Default::default()
+    };
+    let applied = ap.apply(sa).await?;
+    Ok(applied.metadata.name.map_or(Token::None, Token::ServiceAccount))
 }
 
 fn server_spec(m: &ModelSpec, stack: &str, service_account: Option<&str>) -> Value {

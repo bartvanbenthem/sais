@@ -11,6 +11,9 @@ use tracing::{debug, info};
 use super::catalog::Planned;
 use crate::error::{Error, Result};
 
+/// How much of helm's stderr goes into an error.
+const MAX_ERROR_LEN: usize = 1000;
+
 #[derive(Clone, Debug)]
 pub struct Helm {
     bin: String,
@@ -88,8 +91,8 @@ impl Helm {
         }
         let stderr = String::from_utf8_lossy(&out.stderr);
         let mut msg = stderr.trim().to_string();
-        if msg.len() > 1000 {
-            msg = format!("{}…", &msg[..msg.floor_char_boundary(1000)]);
+        if msg.len() > MAX_ERROR_LEN {
+            msg = format!("{}…", &msg[..msg.floor_char_boundary(MAX_ERROR_LEN)]);
         }
         Err(Error::Helm(format!("helm {}: {msg}", args.first().unwrap_or(&""))))
     }

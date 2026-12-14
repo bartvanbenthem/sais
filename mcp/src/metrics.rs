@@ -55,16 +55,16 @@ impl Metrics {
             backfilled: Counter::default(),
             expired: Counter::default(),
         };
-        let r = &mut m.registry;
+        let registry = &mut m.registry;
         // Counters get their _total suffix from the encoder.
-        r.register("sais_mcp_tool_calls", "Tool calls by tool, client and outcome (ok, error).", m.calls.clone());
-        r.register("sais_mcp_tool_duration_seconds", "How long tool calls take.", m.duration.clone());
-        r.register("sais_mcp_tool_results", "Hits a search or recall returns.", m.results.clone());
-        r.register("sais_mcp_embedding_requests", "Calls to the embeddings model by outcome.", m.embeddings.clone());
-        r.register("sais_mcp_embedding_duration_seconds", "How long the embeddings model takes.", m.embed_time.clone());
-        r.register("sais_mcp_database_ready", "1 when the database and its tables are ready.", m.ready.clone());
-        r.register("sais_mcp_backfilled_embeddings", "Rows embedded after they were stored.", m.backfilled.clone());
-        r.register("sais_mcp_expired_memories", "Memories deleted past memory.retentionDays.", m.expired.clone());
+        registry.register("sais_mcp_tool_calls", "Tool calls by tool, client and outcome (ok, error).", m.calls.clone());
+        registry.register("sais_mcp_tool_duration_seconds", "How long tool calls take.", m.duration.clone());
+        registry.register("sais_mcp_tool_results", "Hits a search or recall returns.", m.results.clone());
+        registry.register("sais_mcp_embedding_requests", "Calls to the embeddings model by outcome.", m.embeddings.clone());
+        registry.register("sais_mcp_embedding_duration_seconds", "How long the embeddings model takes.", m.embed_time.clone());
+        registry.register("sais_mcp_database_ready", "1 when the database and its tables are ready.", m.ready.clone());
+        registry.register("sais_mcp_backfilled_embeddings", "Rows embedded after they were stored.", m.backfilled.clone());
+        registry.register("sais_mcp_expired_memories", "Memories deleted past memory.retentionDays.", m.expired.clone());
         m
     }
 
@@ -96,7 +96,7 @@ impl Metrics {
 /// never the query or the content. The portal's audit trail reads these
 /// lines (field sais: mcp) from the pods' logs.
 pub struct Audit {
-    w: Mutex<Box<dyn Write + Send>>,
+    writer: Mutex<Box<dyn Write + Send>>,
     server: String,
 }
 
@@ -121,18 +121,18 @@ pub struct AuditRecord {
 }
 
 impl Audit {
-    pub fn new(w: Box<dyn Write + Send>, server: &str) -> Audit {
-        Audit { w: Mutex::new(w), server: server.into() }
+    pub fn new(writer: Box<dyn Write + Send>, server: &str) -> Audit {
+        Audit { writer: Mutex::new(writer), server: server.into() }
     }
 
-    pub fn write(&self, mut r: AuditRecord) {
-        r.sais = "mcp".into();
-        r.server = self.server.clone();
-        let mut raw = serde_json::to_vec(&r).unwrap_or_default();
-        raw.push(b'\n');
-        let mut w = self.w.lock().unwrap();
-        let _ = w.write_all(&raw);
-        let _ = w.flush();
+    pub fn write(&self, mut record: AuditRecord) {
+        record.sais = "mcp".into();
+        record.server = self.server.clone();
+        let mut line = serde_json::to_vec(&record).unwrap_or_default();
+        line.push(b'\n');
+        let mut writer = self.writer.lock().unwrap();
+        let _ = writer.write_all(&line);
+        let _ = writer.flush();
     }
 }
 

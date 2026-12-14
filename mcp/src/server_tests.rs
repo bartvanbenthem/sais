@@ -2,7 +2,7 @@ use super::*;
 use crate::config::*;
 use crate::embed::BoxFuture;
 use crate::metrics::{Audit, AuditRecord};
-use crate::store::{Document, MemoryItem};
+use crate::store::{Document, MemoryItem, Ranked, Stored};
 use crate::tools::{Backend, MAX_LIMIT};
 use anyhow::Result;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ClientConfig};
@@ -26,36 +26,37 @@ impl Backend for FakeBackend {
     fn problem(&self) -> String {
         self.problem.lock().unwrap().clone()
     }
-    fn search<'a>(&'a self, q: &'a str, k: i64, _: &'a Map<String, Value>) -> BoxFuture<'a, Result<(Vec<Document>, String)>> {
+    fn search(&self, query: String, k: i64, _: Map<String, Value>) -> BoxFuture<'_, Result<Ranked<Document>>> {
         Box::pin(async move {
-            Ok((vec![Document { id: "1".into(), title: "Refunds".into(), content: format!("within {q}"), score: k as f64,
-                ..Default::default() }], String::new()))
+            let hit = Document { id: "1".into(), title: "Refunds".into(), content: format!("within {query}"), score: k as f64,
+                ..Default::default() };
+            Ok(Ranked { hits: vec![hit], warning: String::new() })
         })
     }
-    fn fetch<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<Document>>> {
+    fn fetch(&self, id: String) -> BoxFuture<'_, Result<Option<Document>>> {
         Box::pin(async move {
             Ok((id == "1").then(|| Document { id: "1".into(), content: "all of it".into(), ..Default::default() }))
         })
     }
-    fn add_document<'a>(&'a self, _: &'a Document) -> BoxFuture<'a, Result<(String, bool)>> {
-        Box::pin(async { Ok(("7".into(), true)) })
+    fn add_document(&self, _: Document) -> BoxFuture<'_, Result<Stored<String>>> {
+        Box::pin(async { Ok(Stored { id: "7".into(), embedded: true }) })
     }
-    fn delete_document<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<bool>> {
+    fn delete_document(&self, _: String) -> BoxFuture<'_, Result<bool>> {
         Box::pin(async { Ok(true) })
     }
-    fn remember<'a>(&'a self, client: &'a str, content: &'a str, _: &'a [String]) -> BoxFuture<'a, Result<(i64, bool)>> {
+    fn remember(&self, client: String, content: String, _: Vec<String>) -> BoxFuture<'_, Result<Stored<i64>>> {
         Box::pin(async move {
             self.remember.lock().unwrap().push(format!("{client}: {content}"));
-            Ok((3, true))
+            Ok(Stored { id: 3, embedded: true })
         })
     }
-    fn recall<'a>(&'a self, client: &'a str, _: &'a str, _: i64, _: &'a [String]) -> BoxFuture<'a, Result<(Vec<MemoryItem>, String)>> {
+    fn recall(&self, client: String, _: String, _: i64, _: Vec<String>) -> BoxFuture<'_, Result<Ranked<MemoryItem>>> {
         Box::pin(async move {
-            self.recalled.lock().unwrap().push(client.into());
-            Ok((vec![MemoryItem { id: 3, content: "remembered".into(), ..Default::default() }], String::new()))
+            self.recalled.lock().unwrap().push(client);
+            Ok(Ranked { hits: vec![MemoryItem { id: 3, content: "remembered".into(), ..Default::default() }], warning: String::new() })
         })
     }
-    fn forget<'a>(&'a self, _: &'a str, _: i64) -> BoxFuture<'a, Result<bool>> {
+    fn forget(&self, _: String, _: i64) -> BoxFuture<'_, Result<bool>> {
         Box::pin(async { Ok(true) })
     }
 }

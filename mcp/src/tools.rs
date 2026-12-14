@@ -15,58 +15,69 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::*;
 use crate::embed::{BoxFuture, truncate};
 use crate::metrics::{Audit, AuditRecord, Metrics};
-use crate::store::{Document, MemoryItem, SNIPPET, Store};
+use crate::store::{Document, MemoryItem, Ranked, SNIPPET, Store, Stored};
 
 /// What the tools need from the store (a fake in tests).
 pub trait Backend: Send + Sync {
     fn problem(&self) -> String;
-    fn search<'a>(&'a self, query: &'a str, k: i64, filter: &'a Map<String, Value>) -> BoxFuture<'a, Result<(Vec<Document>, String)>>;
-    fn fetch<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<Document>>>;
-    fn add_document<'a>(&'a self, d: &'a Document) -> BoxFuture<'a, Result<(String, bool)>>;
-    fn delete_document<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<bool>>;
-    fn remember<'a>(&'a self, client: &'a str, content: &'a str, tags: &'a [String]) -> BoxFuture<'a, Result<(i64, bool)>>;
-    fn recall<'a>(&'a self, client: &'a str, query: &'a str, k: i64, tags: &'a [String]) -> BoxFuture<'a, Result<(Vec<MemoryItem>, String)>>;
-    fn forget<'a>(&'a self, client: &'a str, id: i64) -> BoxFuture<'a, Result<bool>>;
+    fn search(&self, query: String, k: i64, filter: Map<String, Value>) -> BoxFuture<'_, Result<Ranked<Document>>>;
+    fn fetch(&self, id: String) -> BoxFuture<'_, Result<Option<Document>>>;
+    fn add_document(&self, document: Document) -> BoxFuture<'_, Result<Stored<String>>>;
+    fn delete_document(&self, id: String) -> BoxFuture<'_, Result<bool>>;
+    fn remember(&self, client: String, content: String, tags: Vec<String>) -> BoxFuture<'_, Result<Stored<i64>>>;
+    fn recall(&self, client: String, query: String, k: i64, tags: Vec<String>) -> BoxFuture<'_, Result<Ranked<MemoryItem>>>;
+    fn forget(&self, client: String, id: i64) -> BoxFuture<'_, Result<bool>>;
 }
 
 impl Backend for Store {
     fn problem(&self) -> String {
         Store::problem(self)
     }
-    fn search<'a>(&'a self, query: &'a str, k: i64, filter: &'a Map<String, Value>) -> BoxFuture<'a, Result<(Vec<Document>, String)>> {
+    fn search(&self, query: String, k: i64, filter: Map<String, Value>) -> BoxFuture<'_, Result<Ranked<Document>>> {
         Box::pin(Store::search(self, query, k, filter))
     }
-    fn fetch<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Option<Document>>> {
+    fn fetch(&self, id: String) -> BoxFuture<'_, Result<Option<Document>>> {
         Box::pin(Store::fetch(self, id))
     }
-    fn add_document<'a>(&'a self, d: &'a Document) -> BoxFuture<'a, Result<(String, bool)>> {
-        Box::pin(Store::add_document(self, d))
+    fn add_document(&self, document: Document) -> BoxFuture<'_, Result<Stored<String>>> {
+        Box::pin(Store::add_document(self, document))
     }
-    fn delete_document<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<bool>> {
+    fn delete_document(&self, id: String) -> BoxFuture<'_, Result<bool>> {
         Box::pin(Store::delete_document(self, id))
     }
-    fn remember<'a>(&'a self, client: &'a str, content: &'a str, tags: &'a [String]) -> BoxFuture<'a, Result<(i64, bool)>> {
+    fn remember(&self, client: String, content: String, tags: Vec<String>) -> BoxFuture<'_, Result<Stored<i64>>> {
         Box::pin(Store::remember(self, client, content, tags))
     }
-    fn recall<'a>(&'a self, client: &'a str, query: &'a str, k: i64, tags: &'a [String]) -> BoxFuture<'a, Result<(Vec<MemoryItem>, String)>> {
+    fn recall(&self, client: String, query: String, k: i64, tags: Vec<String>) -> BoxFuture<'_, Result<Ranked<MemoryItem>>> {
         Box::pin(Store::recall(self, client, query, k, tags))
     }
-    fn forget<'a>(&'a self, client: &'a str, id: i64) -> BoxFuture<'a, Result<bool>> {
+    fn forget(&self, client: String, id: i64) -> BoxFuture<'_, Result<bool>> {
         Box::pin(Store::forget(self, client, id))
     }
 }
 
 // Limits on what a call may send.
+/// Bytes in a search or recall query.
 const MAX_QUERY: usize = 4000;
+/// Bytes in a document's content.
 const MAX_DOCUMENT: usize = 200_000;
+/// Bytes in a memory.
 const MAX_MEMORY: usize = 20_000;
+/// Tags on a memory, or in a recall.
 const MAX_TAGS: usize = 20;
-pub const MAX_LIMIT: i64 = 50;
+/// Bytes in one tag.
+const MAX_TAG_LEN: usize = 100;
+/// Hits a call may ask for.
+pub const MAX_LIMIT: i64 = MAX_TOP_K;
+/// Memories a recall returns unless it asks for another number.
+const DEFAULT_RECALL_LIMIT: i64 = 10;
+/// Bytes of a failed call's error in its audit line.
+const MAX_AUDIT_ERROR: usize = 300;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SearchIn {
@@ -181,12 +192,44 @@ pub struct Tools {
     version: String,
 }
 
-/// A tool's result for the audit: hits returned or rows changed, and the
-/// document or memory it concerns.
-type Outcome<Out> = (Out, Option<i64>, String);
+/// A tool's output, and what its audit line records: hits returned or
+/// rows changed, and the document or memory it concerns.
+struct Outcome<Out> {
+    output: Out,
+    results: Option<i64>,
+    id: String,
+}
+
+/// What a tool's work failed with, and the audit's id for it.
+struct Failed {
+    err: anyhow::Error,
+    id: String,
+}
+
+impl Failed {
+    /// A failure concerning the document or memory id.
+    fn about(id: &str, err: anyhow::Error) -> Self {
+        Failed { err, id: id.to_string() }
+    }
+}
+
+impl From<anyhow::Error> for Failed {
+    fn from(err: anyhow::Error) -> Self {
+        Failed { err, id: String::new() }
+    }
+}
+
+type ToolResult<Out> = std::result::Result<Outcome<Out>, Failed>;
 
 fn limit(n: i64, def: i64) -> i64 {
     if n <= 0 { def } else { n.min(MAX_LIMIT) }
+}
+
+fn check_not_empty(field: &str, s: &str) -> Result<()> {
+    if s.trim().is_empty() {
+        bail!("{field} is empty");
+    }
+    Ok(())
 }
 
 fn check_len(field: &str, s: &str, max: usize) -> Result<()> {
@@ -200,8 +243,8 @@ fn check_tags(tags: &[String]) -> Result<()> {
     if tags.len() > MAX_TAGS {
         bail!("{} tags; at most {MAX_TAGS}", tags.len());
     }
-    if tags.iter().any(|t| t.is_empty() || t.len() > 100) {
-        bail!("a tag is 1 to 100 characters");
+    if tags.iter().any(|t| t.is_empty() || t.len() > MAX_TAG_LEN) {
+        bail!("a tag is 1 to {MAX_TAG_LEN} characters");
     }
     Ok(())
 }
@@ -210,20 +253,32 @@ fn id_string(id: i64) -> String {
     if id == 0 { String::new() } else { id.to_string() }
 }
 
-/// What a tool's work failed with, and the audit's id for it.
-struct Failed {
-    err: anyhow::Error,
-    id: String,
+/// A tool's definition: its input and output schemas from In and Out.
+fn definition<In: JsonSchema + 'static, Out: JsonSchema + 'static>(name: &'static str, title: &str, description: String,
+    annotations: ToolAnnotations) -> Tool {
+    Tool::new(name, description, schema_for_type::<In>())
+        .with_title(title)
+        .with_raw_output_schema(schema_for_output::<Out>())
+        .with_annotations(annotations)
 }
 
-impl From<anyhow::Error> for Failed {
-    fn from(err: anyhow::Error) -> Self {
-        Failed { err, id: String::new() }
+/// The tool's result for the client, recording how it went in record.
+fn respond<Out: Serialize>(result: ToolResult<Out>, record: &mut AuditRecord) -> CallToolResult {
+    match result {
+        Ok(Outcome { output, results, id }) => {
+            record.results = results;
+            record.id = id;
+            record.outcome = "ok".into();
+            CallToolResult::structured(serde_json::to_value(output).unwrap_or_default())
+        }
+        Err(Failed { err, id }) => {
+            let msg = format!("{err:#}");
+            record.id = id;
+            record.outcome = "error".into();
+            record.error = truncate(&msg, MAX_AUDIT_ERROR);
+            CallToolResult::error(vec![ContentBlock::text(msg)])
+        }
     }
-}
-
-fn failed(id: &str) -> impl FnOnce(anyhow::Error) -> Failed + '_ {
-    move |err| Failed { err, id: id.to_string() }
 }
 
 impl Tools {
@@ -237,22 +292,22 @@ impl Tools {
     }
 
     fn instructions(&self, allowed: &[&str]) -> String {
-        let mut b = format!("MCP server {} of SAIS project {}.", self.cfg.server, self.cfg.namespace);
+        let mut text = format!("MCP server {} of SAIS project {}.", self.cfg.server, self.cfg.namespace);
         if allowed.contains(&TOOL_SEARCH) {
-            b.push_str(" Search the project's knowledge base before answering from general knowledge, and cite the source of what you use.");
+            text.push_str(" Search the project's knowledge base before answering from general knowledge, and cite the source of what you use.");
         }
         if allowed.contains(&TOOL_RECALL) {
-            b.push_str(" Recall memories at the start of a task; remember what will matter in later conversations (preferences, decisions, outcomes), never secrets.");
+            text.push_str(" Recall memories at the start of a task; remember what will matter in later conversations (preferences, decisions, outcomes), never secrets.");
         }
         if allowed.is_empty() {
-            b.push_str(" This client may call no tools.");
+            text.push_str(" This client may call no tools.");
         }
-        b
+        text
     }
 
     /// The definitions of the tools in allowed, in the order of ALL_TOOLS.
     fn definitions(&self, allowed: &[&str]) -> Vec<Tool> {
-        let r = &self.cfg.retrieval;
+        let mode = &self.cfg.retrieval.mode;
         let scope = if self.cfg.memory.scope == SCOPE_SHARED {
             "shared by every client of this server"
         } else {
@@ -261,32 +316,25 @@ impl Tools {
         let read_only = ToolAnnotations::new().read_only(true).open_world(false);
         let writes = ToolAnnotations::new().destructive(false).open_world(false);
         let deletes = ToolAnnotations::new().destructive(true).idempotent(true).open_world(false);
-        fn tool<In: JsonSchema + 'static, Out: JsonSchema + 'static>(name: &'static str, title: &str, description: String,
-            annotations: ToolAnnotations) -> Tool {
-            Tool::new(name, description, schema_for_type::<In>())
-                .with_title(title)
-                .with_raw_output_schema(schema_for_output::<Out>())
-                .with_annotations(annotations)
-        }
         let all = [
-            tool::<SearchIn, SearchOut>(TOOL_SEARCH, "Search the knowledge base", format!(
-                "Searches the project's documents ({} search) and returns the best hits, best first, each with an id, \
-                title, source and the first {SNIPPET} characters of its content. Use fetch for a whole document.", r.mode),
+            definition::<SearchIn, SearchOut>(TOOL_SEARCH, "Search the knowledge base", format!(
+                "Searches the project's documents ({mode} search) and returns the best hits, best first, each with an id, \
+                title, source and the first {SNIPPET} characters of its content. Use fetch for a whole document."),
                 read_only.clone()),
-            tool::<FetchIn, Document>(TOOL_FETCH, "Fetch a document", "Returns a whole document by the id search gave.".into(),
+            definition::<FetchIn, Document>(TOOL_FETCH, "Fetch a document", "Returns a whole document by the id search gave.".into(),
                 read_only.clone()),
-            tool::<AddDocumentIn, AddOut>(TOOL_ADD_DOCUMENT, "Add a document",
+            definition::<AddDocumentIn, AddOut>(TOOL_ADD_DOCUMENT, "Add a document",
                 "Adds a document to the knowledge base, searchable right away. Split long texts into sections of a few \
                 paragraphs, one document each, with the same source.".into(), writes.clone()),
-            tool::<DeleteDocumentIn, DeletedOut>(TOOL_DELETE_DOCUMENT, "Delete a document",
+            definition::<DeleteDocumentIn, DeletedOut>(TOOL_DELETE_DOCUMENT, "Delete a document",
                 "Removes a document from the knowledge base.".into(), deletes.clone()),
-            tool::<RememberIn, RememberOut>(TOOL_REMEMBER, "Remember", format!(
+            definition::<RememberIn, RememberOut>(TOOL_REMEMBER, "Remember", format!(
                 "Stores a memory for later conversations: one self-contained fact, preference, decision or outcome per call. \
                 Memories are {scope}."), writes),
-            tool::<RecallIn, RecallOut>(TOOL_RECALL, "Recall", format!(
+            definition::<RecallIn, RecallOut>(TOOL_RECALL, "Recall", format!(
                 "Returns the memories most relevant to a query, best first, or the most recent ones without a query. \
                 Memories are {scope}."), read_only),
-            tool::<ForgetIn, ForgetOut>(TOOL_FORGET, "Forget",
+            definition::<ForgetIn, ForgetOut>(TOOL_FORGET, "Forget",
                 "Deletes a memory by its id (from recall), e.g. when it is wrong or outdated.".into(), deletes),
         ];
         all.into_iter().filter(|t| allowed.contains(&t.name.as_ref())).collect()
@@ -299,100 +347,116 @@ impl Tools {
         In: DeserializeOwned,
         Out: Serialize,
         F: FnOnce(In) -> Fut,
-        Fut: Future<Output = std::result::Result<Outcome<Out>, Failed>>,
+        Fut: Future<Output = ToolResult<Out>>,
     {
         let started = Instant::now();
         let time = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
-        let p = self.backend.problem();
-        let res = if !p.is_empty() {
-            Err(Failed::from(anyhow!("the server isn't ready: {p}")))
-        } else {
-            match serde_json::from_value::<In>(Value::Object(args)) {
-                Err(e) => Err(Failed::from(anyhow!("invalid arguments: {e}"))),
-                Ok(input) => work(input).await,
-            }
-        };
-        let mut rec = AuditRecord { time, client: client.into(), tool: tool.into(), ..Default::default() };
-        let result = match res {
-            Ok((out, results, id)) => {
-                rec.results = results;
-                rec.id = id;
-                rec.outcome = "ok".into();
-                CallToolResult::structured(serde_json::to_value(out).unwrap_or_default())
-            }
-            Err(Failed { err, id }) => {
-                let msg = format!("{err:#}");
-                rec.id = id;
-                rec.outcome = "error".into();
-                rec.error = truncate(&msg, 300);
-                CallToolResult::error(vec![ContentBlock::text(msg)])
-            }
-        };
-        let elapsed = started.elapsed();
-        rec.duration_ms = elapsed.as_millis() as i64;
-        self.metrics.call(tool, client, &rec.outcome).inc();
-        Metrics::tool(&self.metrics.duration, tool).observe(elapsed.as_secs_f64());
-        if let Some(n) = rec.results.filter(|_| tool == TOOL_SEARCH || tool == TOOL_RECALL) {
-            Metrics::tool(&self.metrics.results, tool).observe(n as f64);
+        let result = self.run(args, work).await;
+        let mut record = AuditRecord { time, client: client.into(), tool: tool.into(), ..Default::default() };
+        let response = respond(result, &mut record);
+        self.record(record, started.elapsed());
+        response
+    }
+
+    /// Runs work on the call's arguments, once the store is ready.
+    async fn run<In, Out, F, Fut>(&self, args: Map<String, Value>, work: F) -> ToolResult<Out>
+    where
+        In: DeserializeOwned,
+        F: FnOnce(In) -> Fut,
+        Fut: Future<Output = ToolResult<Out>>,
+    {
+        let problem = self.backend.problem();
+        if !problem.is_empty() {
+            return Err(anyhow!("the server isn't ready: {problem}").into());
         }
-        self.audit.write(rec);
-        result
+        let input = serde_json::from_value::<In>(Value::Object(args)).map_err(|e| anyhow!("invalid arguments: {e}"))?;
+        work(input).await
+    }
+
+    /// Counts a finished call and writes its audit line.
+    fn record(&self, mut record: AuditRecord, elapsed: Duration) {
+        let tool = record.tool.as_str();
+        record.duration_ms = elapsed.as_millis() as i64;
+        self.metrics.call(tool, &record.client, &record.outcome).inc();
+        Metrics::tool(&self.metrics.duration, tool).observe(elapsed.as_secs_f64());
+        if let Some(hits) = record.results.filter(|_| tool == TOOL_SEARCH || tool == TOOL_RECALL) {
+            Metrics::tool(&self.metrics.results, tool).observe(hits as f64);
+        }
+        self.audit.write(record);
     }
 
     async fn dispatch(&self, client: &str, tool: &str, args: Map<String, Value>) -> CallToolResult {
-        let b = &self.backend;
-        let r = &self.cfg.retrieval;
         match tool {
-            TOOL_SEARCH => self.call(tool, client, args, |i: SearchIn| async move {
-                if i.query.trim().is_empty() {
-                    return Err(anyhow!("query is empty").into());
-                }
-                check_len("query", &i.query, MAX_QUERY)?;
-                let (results, warning) = b.search(&i.query, limit(i.limit, r.top_k), &i.filter).await?;
-                let n = results.len() as i64;
-                Ok((SearchOut { results, warning }, Some(n), String::new()))
-            }).await,
-            TOOL_FETCH => self.call(tool, client, args, |i: FetchIn| async move {
-                match b.fetch(&i.id).await.map_err(failed(&i.id))? {
-                    None => Err(failed(&i.id)(anyhow!("no document {:?}", i.id))),
-                    Some(d) => Ok((d, Some(1), i.id)),
-                }
-            }).await,
-            TOOL_ADD_DOCUMENT => self.call(tool, client, args, |i: AddDocumentIn| async move {
-                if i.content.trim().is_empty() {
-                    return Err(anyhow!("content is empty").into());
-                }
-                check_len("content", &i.content, MAX_DOCUMENT)?;
-                let d = Document { content: i.content, title: i.title, source: i.source, metadata: i.metadata, ..Default::default() };
-                let (id, embedded) = b.add_document(&d).await?;
-                Ok((AddOut { id: id.clone(), embedded }, Some(1), id))
-            }).await,
-            TOOL_DELETE_DOCUMENT => self.call(tool, client, args, |i: DeleteDocumentIn| async move {
-                let deleted = b.delete_document(&i.id).await.map_err(failed(&i.id))?;
-                Ok((DeletedOut { deleted }, Some(deleted as i64), i.id))
-            }).await,
-            TOOL_REMEMBER => self.call(tool, client, args, |i: RememberIn| async move {
-                if i.content.trim().is_empty() {
-                    return Err(anyhow!("content is empty").into());
-                }
-                check_len("content", &i.content, MAX_MEMORY)?;
-                check_tags(&i.tags)?;
-                let (id, embedded) = b.remember(client, &i.content, &i.tags).await?;
-                Ok((RememberOut { id, embedded }, Some(1), id_string(id)))
-            }).await,
-            TOOL_RECALL => self.call(tool, client, args, |i: RecallIn| async move {
-                check_len("query", &i.query, MAX_QUERY)?;
-                check_tags(&i.tags)?;
-                let (memories, warning) = b.recall(client, &i.query, limit(i.limit, 10), &i.tags).await?;
-                let n = memories.len() as i64;
-                Ok((RecallOut { memories, warning }, Some(n), String::new()))
-            }).await,
-            TOOL_FORGET => self.call(tool, client, args, |i: ForgetIn| async move {
-                let forgotten = b.forget(client, i.id).await.map_err(failed(&id_string(i.id)))?;
-                Ok((ForgetOut { forgotten }, Some(forgotten as i64), id_string(i.id)))
-            }).await,
+            TOOL_SEARCH => self.call(tool, client, args, |input| self.search(input)).await,
+            TOOL_FETCH => self.call(tool, client, args, |input| self.fetch(input)).await,
+            TOOL_ADD_DOCUMENT => self.call(tool, client, args, |input| self.add_document(input)).await,
+            TOOL_DELETE_DOCUMENT => self.call(tool, client, args, |input| self.delete_document(input)).await,
+            TOOL_REMEMBER => self.call(tool, client, args, |input| self.remember(client.to_string(), input)).await,
+            TOOL_RECALL => self.call(tool, client, args, |input| self.recall(client.to_string(), input)).await,
+            TOOL_FORGET => self.call(tool, client, args, |input| self.forget(client.to_string(), input)).await,
             _ => unreachable!("dispatch of an unknown tool {tool}"),
         }
+    }
+
+    async fn search(&self, input: SearchIn) -> ToolResult<SearchOut> {
+        check_not_empty("query", &input.query)?;
+        check_len("query", &input.query, MAX_QUERY)?;
+        let k = limit(input.limit, self.cfg.retrieval.top_k);
+        let Ranked { hits, warning } = self.backend.search(input.query, k, input.filter).await?;
+        let results = Some(hits.len() as i64);
+        Ok(Outcome { output: SearchOut { results: hits, warning }, results, id: String::new() })
+    }
+
+    async fn fetch(&self, input: FetchIn) -> ToolResult<Document> {
+        let id = input.id;
+        let found = self.backend.fetch(id.clone()).await.map_err(|err| Failed::about(&id, err))?;
+        let Some(document) = found else {
+            return Err(Failed::about(&id, anyhow!("no document {id:?}")));
+        };
+        Ok(Outcome { output: document, results: Some(1), id })
+    }
+
+    async fn add_document(&self, input: AddDocumentIn) -> ToolResult<AddOut> {
+        check_not_empty("content", &input.content)?;
+        check_len("content", &input.content, MAX_DOCUMENT)?;
+        let document = Document {
+            content: input.content,
+            title: input.title,
+            source: input.source,
+            metadata: input.metadata,
+            ..Default::default()
+        };
+        let Stored { id, embedded } = self.backend.add_document(document).await?;
+        Ok(Outcome { output: AddOut { id: id.clone(), embedded }, results: Some(1), id })
+    }
+
+    async fn delete_document(&self, input: DeleteDocumentIn) -> ToolResult<DeletedOut> {
+        let id = input.id;
+        let deleted = self.backend.delete_document(id.clone()).await.map_err(|err| Failed::about(&id, err))?;
+        Ok(Outcome { output: DeletedOut { deleted }, results: Some(deleted as i64), id })
+    }
+
+    async fn remember(&self, client: String, input: RememberIn) -> ToolResult<RememberOut> {
+        check_not_empty("content", &input.content)?;
+        check_len("content", &input.content, MAX_MEMORY)?;
+        check_tags(&input.tags)?;
+        let Stored { id, embedded } = self.backend.remember(client, input.content, input.tags).await?;
+        Ok(Outcome { output: RememberOut { id, embedded }, results: Some(1), id: id_string(id) })
+    }
+
+    async fn recall(&self, client: String, input: RecallIn) -> ToolResult<RecallOut> {
+        check_len("query", &input.query, MAX_QUERY)?;
+        check_tags(&input.tags)?;
+        let k = limit(input.limit, DEFAULT_RECALL_LIMIT);
+        let Ranked { hits, warning } = self.backend.recall(client, input.query, k, input.tags).await?;
+        let results = Some(hits.len() as i64);
+        Ok(Outcome { output: RecallOut { memories: hits, warning }, results, id: String::new() })
+    }
+
+    async fn forget(&self, client: String, input: ForgetIn) -> ToolResult<ForgetOut> {
+        let id = id_string(input.id);
+        let forgotten = self.backend.forget(client, input.id).await.map_err(|err| Failed::about(&id, err))?;
+        Ok(Outcome { output: ForgetOut { forgotten }, results: Some(forgotten as i64), id })
     }
 }
 

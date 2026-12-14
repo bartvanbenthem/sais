@@ -21,14 +21,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Value, json};
 use url::Url;
 
-use super::Part;
 use super::apply::Applier;
-use super::models;
-use crate::api::{AIStack, GatewayClient, PerMinute, ProviderSchema};
+use super::{Part, client_keys, models};
+use crate::api::{AIStack, ExposeSpec, GatewayClient, PerMinute, ProviderSchema};
 use crate::error::{Error, Result};
 use crate::external::*;
 use crate::platform::catalog::INFERENCE_POOL_CRD;
-use crate::util::{Crds, condition_true, random_key, sha256_hex};
+use crate::util::{Crds, condition_true, sha256_hex};
 
 pub const CLIENT_HEADER: &str = "x-sais-client";
 const EXT_PROC_METRICS_PORT: u16 = 1064;
@@ -45,9 +44,9 @@ pub fn endpoint(stack: &str, ns: &str) -> String {
     format!("http://{}.{ns}.svc/v1", name(stack))
 }
 
-pub struct Settings<'a> {
-    pub gateway_class: &'a str,
-    pub default_issuer: &'a str,
+pub struct Settings {
+    pub gateway_class: String,
+    pub default_issuer: String,
     /// Clients the stack itself needs (the MCP server's embeddings).
     pub internal_clients: Vec<String>,
 }
@@ -60,11 +59,24 @@ pub struct GatewayOut {
     pub external_endpoint: Option<String>,
 }
 
+impl GatewayOut {
+    fn without_gateway(part: Part) -> Self {
+        GatewayOut { part, keys: BTreeMap::new(), models: vec![], external_endpoint: None }
+    }
+}
+
+/// A provider's API key: a key of a Secret in the stack's namespace.
+#[derive(Clone, Debug, PartialEq)]
+struct ProviderKey {
+    secret: String,
+    key: String,
+}
+
 /// Where a model's requests go.
 #[derive(Clone, Debug, PartialEq)]
 enum Target {
     Pool(String),
-    Endpoint { url: String, schema: ProviderSchema, upstream: Option<String>, key: Option<(String, String)> },
+    Endpoint { url: String, schema: ProviderSchema, upstream: Option<String>, key: Option<ProviderKey> },
 }
 
 #[derive(Clone, Debug)]
@@ -74,92 +86,156 @@ struct Route {
     fallbacks: Vec<String>,
 }
 
-pub async fn reconcile(ap: &mut Applier, cr: &AIStack, crds: &Crds, settings: &Settings<'_>) -> Result<GatewayOut> {
+/// The gateways the stack's clients reach: the internal one, and with
+/// expose the external one.
+struct Gateways {
+    /// The internal Gateway as applied, with its status.
+    internal: Gateway,
+    /// A reference to each gateway, for the policies and the route.
+    refs: Vec<Value>,
+    /// Each gateway's name.
+    names: Vec<String>,
+    external_endpoint: Option<String>,
+    /// What the external endpoint still waits for.
+    external_waiting: Vec<String>,
+}
+
+pub async fn reconcile(ap: &mut Applier, cr: &AIStack, crds: &Crds, settings: Settings) -> Result<GatewayOut> {
     let spec = &cr.spec.gateway;
-    let empty = |part| GatewayOut { part, keys: BTreeMap::new(), models: vec![], external_endpoint: None };
     if !spec.enabled {
-        return Ok(empty(Part::disabled()));
+        return Ok(GatewayOut::without_gateway(Part::disabled()));
     }
     if !crds.has_all(&[Gateway::CRD, EnvoyProxy::CRD, SecurityPolicy::CRD, EgBackend::CRD]) {
-        return Ok(empty(Part::missing("Envoy Gateway", "envoyGateway")));
+        return Ok(GatewayOut::without_gateway(Part::missing("Envoy Gateway", "envoyGateway")));
     }
     if !crds.has_all(&[AIGatewayRoute::CRD, AIServiceBackend::CRD]) {
-        return Ok(empty(Part::missing("Agent Router", "agentRouter")));
+        return Ok(GatewayOut::without_gateway(Part::missing("Agent Router", "agentRouter")));
     }
-    let gw = name(&ap.stack);
     let routes = routes(cr, &ap.stack, &ap.ns, crds.has(INFERENCE_POOL_CRD));
 
-    // ---- keys: one per client, generated once and kept
     let existing = ap.secret_data(&keys_secret(&ap.stack)).await?;
-    let mut keys = BTreeMap::new();
-    for c in spec.clients.iter().map(|c| c.name.clone()).chain(settings.internal_clients.iter().cloned()) {
-        let key = existing.get(&c).filter(|k| !k.is_empty()).cloned().unwrap_or_else(|| random_key(40));
-        keys.insert(c, key);
-    }
+    let clients = spec.clients.iter().map(|c| c.name.clone()).chain(settings.internal_clients.iter().cloned());
+    let keys = client_keys(&existing, clients);
     ap.apply_secret(&keys_secret(&ap.stack), keys.clone()).await?;
 
-    // ---- proxies and gateways
-    let ep_spec = |service: Value| json!({
-        "provider": {"type": "Kubernetes", "kubernetes": {
-            "envoyService": service,
-            "envoyDeployment": {"replicas": spec.replicas},
-        }},
-        "telemetry": telemetry(),
-    });
-    ap.apply(EnvoyProxy::new(ap.meta(&gw), ep_spec(json!({"name": gw, "type": "ClusterIP"})))).await?;
-    let gateway = ap.apply(Gateway::new(ap.meta(&gw), json!({
-        "gatewayClassName": settings.gateway_class,
-        "listeners": [{"name": "http", "protocol": "HTTP", "port": 80}],
-        "infrastructure": {"parametersRef": {"group": "gateway.envoyproxy.io", "kind": "EnvoyProxy", "name": gw}},
-    }))).await?;
-    let mut gateway_refs = vec![json!({"group": "gateway.networking.k8s.io", "kind": "Gateway", "name": gw})];
-    let mut gateways = vec![gw.clone()];
-
-    let mut external_waiting = Vec::new();
-    let mut external_endpoint = None;
-    if let Some(e) = &spec.expose {
-        let external = format!("{gw}-external");
-        let mut service = json!({"name": external, "type": "LoadBalancer", "loadBalancerSourceRanges": e.load_balancer_source_ranges});
-        if !e.annotations.is_empty() {
-            service["annotations"] = json!(e.annotations);
-        }
-        ap.apply(EnvoyProxy::new(ap.meta(&external), ep_spec(service))).await?;
-        let issuer = e.issuer.clone().unwrap_or_else(|| settings.default_issuer.to_string());
-        let tls = format!("{gw}-tls");
-        if crds.has(Certificate::CRD) {
-            let cert = ap.apply(Certificate::new(ap.meta(&tls), json!({
-                "secretName": tls,
-                "dnsNames": [e.hostname],
-                "issuerRef": {"group": "cert-manager.io", "kind": "ClusterIssuer", "name": issuer},
-            }))).await?;
-            if !condition_true(&cert.status, "Ready") {
-                external_waiting.push(format!("certificate {tls} (ClusterIssuer {issuer})"));
-            }
-        } else {
-            external_waiting.push("cert-manager, for the certificate (spec.dependencies.certManager)".into());
-        }
-        let ext = ap.apply(Gateway::new(ap.meta(&external), json!({
-            "gatewayClassName": settings.gateway_class,
-            "listeners": [{"name": "https", "protocol": "HTTPS", "port": 443, "hostname": e.hostname,
-                "tls": {"mode": "Terminate", "certificateRefs": [{"kind": "Secret", "name": tls}]}}],
-            "infrastructure": {"parametersRef": {"group": "gateway.envoyproxy.io", "kind": "EnvoyProxy", "name": external}},
-        }))).await?;
-        if ext.status["addresses"].as_array().is_none_or(|a| a.is_empty()) {
-            external_waiting.push("a LoadBalancer address".into());
-        }
-        gateway_refs.push(json!({"group": "gateway.networking.k8s.io", "kind": "Gateway", "name": external}));
-        gateways.push(external);
-        external_endpoint = Some(format!("https://{}/v1", e.hostname));
+    let gateways = apply_gateways(ap, cr, crds, settings).await?;
+    apply_policies(ap, cr, &routes, &gateways.refs).await?;
+    let problems = apply_routes(ap, cr, crds, &routes, &gateways.refs).await?;
+    if cr.spec.monitoring.enabled && crds.has(PodMonitor::CRD) {
+        let monitor = format!("{}-tokens", name(&ap.stack));
+        ap.apply(PodMonitor::new(ap.meta_with(&monitor, &cr.spec.monitoring.pod_monitor_labels), pod_monitor(&gateways.names))).await?;
     }
 
-    // ---- traffic and security policies
+    let models: Vec<String> = routes.iter().map(|r| r.name.clone()).collect();
+    let part = gateway_part(&problems, &gateways, models.len(), keys.len());
+    Ok(GatewayOut { part, keys, models, external_endpoint: gateways.external_endpoint })
+}
+
+fn gateway_part(problems: &[String], gateways: &Gateways, models: usize, clients: usize) -> Part {
+    if !problems.is_empty() {
+        Part::failed(problems.join("; "))
+    } else if !condition_true(&gateways.internal.status, "Programmed") {
+        Part::waiting("waiting for Envoy Gateway to program the gateway")
+    } else if !gateways.external_waiting.is_empty() {
+        Part::waiting(format!("waiting for the external endpoint: {}", gateways.external_waiting.join(", ")))
+    } else if models == 0 {
+        Part::ready("gateway ready, without models: add spec.models or spec.gateway.providers")
+    } else {
+        Part::ready(format!("gateway ready with {models} model(s), {clients} client(s)"))
+    }
+}
+
+fn gateway_ref(name: &str) -> Value {
+    json!({"group": "gateway.networking.k8s.io", "kind": "Gateway", "name": name})
+}
+
+/// An EnvoyProxy: replicas proxies behind service, logging each request.
+fn envoy_proxy_spec(replicas: i32, service: Value) -> Value {
+    json!({
+        "provider": {"type": "Kubernetes", "kubernetes": {
+            "envoyService": service,
+            "envoyDeployment": {"replicas": replicas},
+        }},
+        "telemetry": telemetry(),
+    })
+}
+
+/// A Gateway with one listener, run by the EnvoyProxy proxy.
+fn gateway_spec(gateway_class: &str, proxy: &str, listener: Value) -> Value {
+    json!({
+        "gatewayClassName": gateway_class,
+        "listeners": [listener],
+        "infrastructure": {"parametersRef": {"group": "gateway.envoyproxy.io", "kind": "EnvoyProxy", "name": proxy}},
+    })
+}
+
+/// The proxies and gateways: an internal one, and with expose an external one.
+async fn apply_gateways(ap: &mut Applier, cr: &AIStack, crds: &Crds, settings: Settings) -> Result<Gateways> {
+    let gw = name(&ap.stack);
+    let service = json!({"name": gw, "type": "ClusterIP"});
+    ap.apply(EnvoyProxy::new(ap.meta(&gw), envoy_proxy_spec(cr.spec.gateway.replicas, service))).await?;
+    let listener = json!({"name": "http", "protocol": "HTTP", "port": 80});
+    let internal = ap.apply(Gateway::new(ap.meta(&gw), gateway_spec(&settings.gateway_class, &gw, listener))).await?;
+    let mut gateways = Gateways {
+        internal,
+        refs: vec![gateway_ref(&gw)],
+        names: vec![gw],
+        external_endpoint: None,
+        external_waiting: vec![],
+    };
+    if let Some(expose) = &cr.spec.gateway.expose {
+        apply_external_gateway(ap, cr, crds, expose, &settings, &mut gateways).await?;
+    }
+    Ok(gateways)
+}
+
+/// The external gateway: proxies of its own on a LoadBalancer, HTTPS with a
+/// cert-manager certificate.
+async fn apply_external_gateway(ap: &mut Applier, cr: &AIStack, crds: &Crds, expose: &ExposeSpec, settings: &Settings,
+    gateways: &mut Gateways) -> Result<()> {
+    let gw = name(&ap.stack);
+    let external = format!("{gw}-external");
+    let mut service = json!({"name": external, "type": "LoadBalancer", "loadBalancerSourceRanges": expose.load_balancer_source_ranges});
+    if !expose.annotations.is_empty() {
+        service["annotations"] = json!(expose.annotations);
+    }
+    ap.apply(EnvoyProxy::new(ap.meta(&external), envoy_proxy_spec(cr.spec.gateway.replicas, service))).await?;
+    let issuer = expose.issuer.clone().unwrap_or_else(|| settings.default_issuer.clone());
+    let tls = format!("{gw}-tls");
+    if crds.has(Certificate::CRD) {
+        let cert = ap.apply(Certificate::new(ap.meta(&tls), json!({
+            "secretName": tls,
+            "dnsNames": [expose.hostname],
+            "issuerRef": {"group": "cert-manager.io", "kind": "ClusterIssuer", "name": issuer},
+        }))).await?;
+        if !condition_true(&cert.status, "Ready") {
+            gateways.external_waiting.push(format!("certificate {tls} (ClusterIssuer {issuer})"));
+        }
+    } else {
+        gateways.external_waiting.push("cert-manager, for the certificate (spec.dependencies.certManager)".into());
+    }
+    let listener = json!({"name": "https", "protocol": "HTTPS", "port": 443, "hostname": expose.hostname,
+        "tls": {"mode": "Terminate", "certificateRefs": [{"kind": "Secret", "name": tls}]}});
+    let applied = ap.apply(Gateway::new(ap.meta(&external), gateway_spec(&settings.gateway_class, &external, listener))).await?;
+    if applied.status["addresses"].as_array().is_none_or(|a| a.is_empty()) {
+        gateways.external_waiting.push("a LoadBalancer address".into());
+    }
+    gateways.refs.push(gateway_ref(&external));
+    gateways.names.push(external);
+    gateways.external_endpoint = Some(format!("https://{}/v1", expose.hostname));
+    Ok(())
+}
+
+/// The gateways' traffic and security policies: buffers, retries, and a key per client.
+async fn apply_policies(ap: &mut Applier, cr: &AIStack, routes: &[Route], gateway_refs: &[Value]) -> Result<()> {
+    let gw = name(&ap.stack);
     ap.apply(ClientTrafficPolicy::new(ap.meta(&gw), json!({
         "targetRefs": gateway_refs,
         "connection": {"bufferLimit": "50Mi"},
         "http2": {"initialStreamWindowSize": "50Mi", "initialConnectionWindowSize": "50Mi"},
     }))).await?;
     let mut backend_traffic = json!({"targetRefs": gateway_refs, "connection": {"bufferLimit": "50Mi"}});
-    if let Some(retry) = retry_policy(cr, &routes) {
+    if let Some(retry) = retry_policy(cr, routes) {
         backend_traffic["retry"] = retry;
     }
     ap.apply(BackendTrafficPolicy::new(ap.meta(&gw), backend_traffic)).await?;
@@ -172,69 +248,63 @@ pub async fn reconcile(ap: &mut Applier, cr: &AIStack, crds: &Crds, settings: &S
             "forwardClientIDHeader": CLIENT_HEADER,
         },
     }))).await?;
+    Ok(())
+}
 
-    // ---- models
+/// The models' backends, the route with a rule per model, and the rate
+/// limits. It returns why models it couldn't route failed.
+async fn apply_routes(ap: &mut Applier, cr: &AIStack, crds: &Crds, routes: &[Route], gateway_refs: &[Value]) -> Result<Vec<String>> {
+    let gw = name(&ap.stack);
     let mut rules = Vec::new();
     let mut problems = Vec::new();
-    for r in &routes {
-        let matches = json!([{"headers": [{"type": "Exact", "name": "x-ai-eg-model", "value": r.name}]}]);
-        match &r.target {
-            Target::Pool(pool) => rules.push(json!({
-                "matches": matches,
-                "backendRefs": [{"group": "inference.networking.k8s.io", "kind": "InferencePool", "name": pool}],
-            })),
-            Target::Endpoint { .. } => {
-                if let Err(e) = model_backend(ap, crds, r).await {
-                    problems.push(e.to_string());
-                    continue;
-                }
-                rules.push(json!({"matches": matches, "backendRefs": backend_refs(&gw, r, &routes)}));
-            }
+    for route in routes {
+        match model_rule(ap, crds, route, routes).await {
+            Ok(rule) => rules.push(rule),
+            Err(e) => problems.push(e.to_string()),
         }
     }
-    if !rules.is_empty() {
-        ap.apply(AIGatewayRoute::new(ap.meta(&gw), json!({
-            "parentRefs": gateway_refs,
-            "rules": rules,
-            "llmRequestCosts": [
-                {"metadataKey": "llm_input_token", "type": "InputToken"},
-                {"metadataKey": "llm_output_token", "type": "OutputToken"},
-                {"metadataKey": "llm_total_token", "type": "TotalToken"},
-            ],
+    if rules.is_empty() {
+        return Ok(problems);
+    }
+    ap.apply(AIGatewayRoute::new(ap.meta(&gw), json!({
+        "parentRefs": gateway_refs,
+        "rules": rules,
+        "llmRequestCosts": [
+            {"metadataKey": "llm_input_token", "type": "InputToken"},
+            {"metadataKey": "llm_output_token", "type": "OutputToken"},
+            {"metadataKey": "llm_total_token", "type": "TotalToken"},
+        ],
+    }))).await?;
+    if let Some(limits) = token_limits(cr) {
+        ap.apply(BackendTrafficPolicy::new(ap.meta(&format!("{gw}-limits")), json!({
+            "targetRefs": [{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "name": gw}],
+            "mergeType": "StrategicMerge",
+            "rateLimit": {"type": "Global", "global": {"rules": limits}},
         }))).await?;
-        if let Some(limits) = token_limits(cr) {
-            ap.apply(BackendTrafficPolicy::new(ap.meta(&format!("{gw}-limits")), json!({
-                "targetRefs": [{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "name": gw}],
-                "mergeType": "StrategicMerge",
-                "rateLimit": {"type": "Global", "global": {"rules": limits}},
-            }))).await?;
+    }
+    Ok(problems)
+}
+
+/// The route's rule for one model, after applying the model's backend.
+async fn model_rule(ap: &mut Applier, crds: &Crds, route: &Route, routes: &[Route]) -> Result<Value> {
+    let matches = json!([{"headers": [{"type": "Exact", "name": "x-ai-eg-model", "value": route.name}]}]);
+    let backend_refs = match &route.target {
+        Target::Pool(pool) => json!([{"group": "inference.networking.k8s.io", "kind": "InferencePool", "name": pool}]),
+        Target::Endpoint { .. } => {
+            model_backend(ap, crds, route).await?;
+            json!(backend_refs(&name(&ap.stack), route, routes))
         }
-    }
-
-    if cr.spec.monitoring.enabled && crds.has(PodMonitor::CRD) {
-        ap.apply(PodMonitor::new(
-            ap.meta_with(&format!("{gw}-tokens"), &cr.spec.monitoring.pod_monitor_labels),
-            pod_monitor(&gateways),
-        )).await?;
-    }
-
-    let model_names: Vec<String> = routes.iter().map(|r| r.name.clone()).collect();
-    let part = if !problems.is_empty() {
-        Part::failed(problems.join("; "))
-    } else if !condition_true(&gateway.status, "Programmed") {
-        Part::waiting("waiting for Envoy Gateway to program the gateway")
-    } else if !external_waiting.is_empty() {
-        Part::waiting(format!("waiting for the external endpoint: {}", external_waiting.join(", ")))
-    } else if model_names.is_empty() {
-        Part::ready("gateway ready, without models: add spec.models or spec.gateway.providers")
-    } else {
-        Part::ready(format!("gateway ready with {} model(s), {} client(s)", model_names.len(), keys.len()))
     };
-    Ok(GatewayOut { part, keys, models: model_names, external_endpoint })
+    Ok(json!({"matches": matches, "backendRefs": backend_refs}))
 }
 
 fn model_object(gw: &str, model: &str) -> String {
     format!("{gw}-model-{}", &sha256_hex(model)[..8])
+}
+
+/// A self-hosted model's Service: its replicas, without llm-d's picker.
+fn service_target(stack: &str, model: &str, ns: &str) -> Target {
+    Target::Endpoint { url: models::endpoint(stack, model, ns), schema: ProviderSchema::OpenAI, upstream: None, key: None }
 }
 
 /// The routes of every model: self-hosted ones first, then providers.
@@ -246,13 +316,16 @@ fn routes(cr: &AIStack, stack: &str, ns: &str, pools: bool) -> Vec<Route> {
             target: if m.prefix_cache_aware && pools {
                 Target::Pool(models::inference_pool(stack, &m.name))
             } else {
-                Target::Endpoint { url: models::endpoint(stack, &m.name, ns), schema: ProviderSchema::OpenAI, upstream: None, key: None }
+                service_target(stack, &m.name, ns)
             },
             fallbacks: m.fallbacks.clone(),
         });
     }
     for p in &cr.spec.gateway.providers {
-        let key = p.api_key_secret_ref.as_ref().map(|r| (r.name.clone(), r.key.clone().unwrap_or_else(|| "apiKey".into())));
+        let key = p.api_key_secret_ref.as_ref().map(|r| ProviderKey {
+            secret: r.name.clone(),
+            key: r.key.clone().unwrap_or_else(|| "apiKey".into()),
+        });
         all.push(Route {
             name: p.name.clone(),
             target: Target::Endpoint { url: p.endpoint.clone(), schema: p.schema, upstream: p.upstream_model.clone(), key },
@@ -270,7 +343,7 @@ fn routes(cr: &AIStack, stack: &str, ns: &str, pools: bool) -> Vec<Route> {
     let chained: BTreeSet<String> = all.iter().flat_map(|r| r.fallbacks.clone()).collect();
     for r in &mut all {
         if matches!(r.target, Target::Pool(_)) && (!r.fallbacks.is_empty() || chained.contains(&r.name)) {
-            r.target = Target::Endpoint { url: models::endpoint(stack, &r.name, ns), schema: ProviderSchema::OpenAI, upstream: None, key: None };
+            r.target = service_target(stack, &r.name, ns);
         }
     }
     all
@@ -302,22 +375,29 @@ async fn model_backend(ap: &mut Applier, crds: &Crds, r: &Route) -> Result<()> {
             "validation": {"wellKnownCACertificates": "System", "hostname": host},
         }))).await?;
     }
-    if let Some((secret, field)) = key {
-        let source = ap.secret_data(secret).await?;
-        let value = source
-            .get(field)
-            .ok_or_else(|| Error::Invalid(format!("model {}: Secret {secret} has no key {field} (apiKeySecretRef)", r.name)))?;
-        let key_secret = format!("{obj}-apikey");
-        ap.apply_secret(&key_secret, BTreeMap::from([("apiKey".into(), value.clone())])).await?;
-        let target = json!([{"group": "aigateway.envoyproxy.io", "kind": "AIServiceBackend", "name": obj}]);
-        let secret_ref = json!({"secretRef": {"name": key_secret}});
-        let policy = match schema {
-            ProviderSchema::Anthropic => json!({"targetRefs": target, "type": "AnthropicAPIKey", "anthropicAPIKey": secret_ref}),
-            ProviderSchema::AzureOpenAI => json!({"targetRefs": target, "type": "AzureAPIKey", "azureAPIKey": secret_ref}),
-            ProviderSchema::OpenAI => json!({"targetRefs": target, "type": "APIKey", "apiKey": secret_ref}),
-        };
-        ap.apply(BackendSecurityPolicy::new(ap.meta(&obj), policy)).await?;
+    if let Some(key) = key {
+        apply_provider_key(ap, &r.name, &obj, *schema, key).await?;
     }
+    Ok(())
+}
+
+/// A copy of the provider's key, and the policy that sends it upstream.
+async fn apply_provider_key(ap: &mut Applier, model: &str, obj: &str, schema: ProviderSchema, provider_key: &ProviderKey) -> Result<()> {
+    let ProviderKey { secret, key } = provider_key;
+    let source = ap.secret_data(secret).await?;
+    let value = source
+        .get(key)
+        .ok_or_else(|| Error::Invalid(format!("model {model}: Secret {secret} has no key {key} (apiKeySecretRef)")))?;
+    let key_secret = format!("{obj}-apikey");
+    ap.apply_secret(&key_secret, BTreeMap::from([("apiKey".into(), value.clone())])).await?;
+    let target = json!([{"group": "aigateway.envoyproxy.io", "kind": "AIServiceBackend", "name": obj}]);
+    let secret_ref = json!({"secretRef": {"name": key_secret}});
+    let policy = match schema {
+        ProviderSchema::Anthropic => json!({"targetRefs": target, "type": "AnthropicAPIKey", "anthropicAPIKey": secret_ref}),
+        ProviderSchema::AzureOpenAI => json!({"targetRefs": target, "type": "AzureAPIKey", "azureAPIKey": secret_ref}),
+        ProviderSchema::OpenAI => json!({"targetRefs": target, "type": "APIKey", "apiKey": secret_ref}),
+    };
+    ap.apply(BackendSecurityPolicy::new(ap.meta(obj), policy)).await?;
     Ok(())
 }
 
@@ -329,29 +409,31 @@ fn schema_name(s: ProviderSchema) -> &'static str {
     }
 }
 
-/// The model's backend, then its fallbacks one priority lower each.
-fn backend_refs(gw: &str, r: &Route, routes: &[Route]) -> Vec<Value> {
-    let reference = |route: &Route, priority: usize| {
-        let mut v = json!({"name": model_object(gw, &route.name)});
-        let upstream = match &route.target {
-            Target::Endpoint { upstream, .. } => upstream.clone(),
-            Target::Pool(_) => None,
-        };
-        if let Some(u) = upstream {
-            v["modelNameOverride"] = json!(u);
-        } else if priority > 0 {
-            // A fallback answers to its own model name, not the one asked for.
-            v["modelNameOverride"] = json!(route.name);
-        }
-        if priority > 0 {
-            v["priority"] = json!(priority);
-        }
-        v
+/// A reference to route's backend at priority, 0 for the model asked for.
+fn backend_ref(gw: &str, route: &Route, priority: usize) -> Value {
+    let mut reference = json!({"name": model_object(gw, &route.name)});
+    let upstream = match &route.target {
+        Target::Endpoint { upstream, .. } => upstream.clone(),
+        Target::Pool(_) => None,
     };
-    let mut refs = vec![reference(r, 0)];
-    for f in &r.fallbacks {
-        if let Some(fb) = routes.iter().find(|x| &x.name == f) {
-            refs.push(reference(fb, refs.len()));
+    if let Some(upstream) = upstream {
+        reference["modelNameOverride"] = json!(upstream);
+    } else if priority > 0 {
+        // A fallback answers to its own model name, not the one asked for.
+        reference["modelNameOverride"] = json!(route.name);
+    }
+    if priority > 0 {
+        reference["priority"] = json!(priority);
+    }
+    reference
+}
+
+/// The model's backend, then its fallbacks one priority lower each.
+fn backend_refs(gw: &str, route: &Route, routes: &[Route]) -> Vec<Value> {
+    let mut refs = vec![backend_ref(gw, route, 0)];
+    for fallback in &route.fallbacks {
+        if let Some(fallback_route) = routes.iter().find(|r| &r.name == fallback) {
+            refs.push(backend_ref(gw, fallback_route, refs.len()));
         }
     }
     refs
@@ -381,45 +463,62 @@ fn retry_policy(cr: &AIStack, routes: &[Route]) -> Option<Value> {
     Some(v)
 }
 
-/// Global rate limit rules, or None without limits.
-fn token_limits(cr: &AIStack) -> Option<Vec<Value>> {
-    let spec = &cr.spec.gateway;
-    let cost = json!({
+/// The cost of a request against a token limit: the tokens it used, known
+/// once the response is in.
+fn token_cost() -> Value {
+    json!({
         "request": {"from": "Number", "number": 0},
         "response": {"from": "Metadata", "metadata": {"namespace": "io.envoy.ai_gateway", "key": "llm_total_token"}},
-    });
-    let client_selector = |c: &GatewayClient| json!([{"headers": [{"name": CLIENT_HEADER, "type": "Exact", "value": c.name}]}]);
+    })
+}
+
+/// Picks a client's requests, by the header with its name.
+fn client_selectors(client: &GatewayClient) -> Value {
+    json!([{"headers": [{"name": CLIENT_HEADER, "type": "Exact", "value": client.name}]}])
+}
+
+/// A global rate limit rule: limit per unit, counting cost (a request
+/// without), for the requests selectors pick (all without).
+fn limit_rule(limit: i64, unit: &str, cost: Option<Value>, selectors: Option<Value>) -> Value {
+    let mut rule = json!({"limit": {"requests": limit, "unit": unit}, "shared": true});
+    if let Some(cost) = cost {
+        rule["cost"] = cost;
+    }
+    if let Some(selectors) = selectors {
+        rule["clientSelectors"] = selectors;
+    }
+    rule
+}
+
+/// The requests and tokens per minute in limits, for the requests selectors pick.
+fn per_minute_rules(limits: &PerMinute, selectors: Option<Value>) -> Vec<Value> {
     let mut rules = Vec::new();
-    let per_minute = |rules: &mut Vec<Value>, selectors: Option<Value>, p: &PerMinute| {
-        let mut add = |limit: i64, cost: Option<&Value>| {
-            let mut r = json!({"limit": {"requests": limit, "unit": "Minute"}, "shared": true});
-            if let Some(c) = cost {
-                r["cost"] = c.clone();
-            }
-            if let Some(s) = &selectors {
-                r["clientSelectors"] = s.clone();
-            }
-            rules.push(r);
-        };
-        if let Some(n) = p.requests_per_minute.filter(|n| *n > 0) {
-            add(n, None);
-        }
-        if let Some(n) = p.tokens_per_minute.filter(|n| *n > 0) {
-            add(n, Some(&cost));
-        }
-    };
-    for c in &spec.clients {
-        if let Some(n) = c.monthly_tokens.filter(|n| *n > 0) {
-            rules.push(json!({"clientSelectors": client_selector(c), "limit": {"requests": n, "unit": "Month"}, "cost": cost, "shared": true}));
+    if let Some(n) = limits.requests_per_minute.filter(|n| *n > 0) {
+        rules.push(limit_rule(n, "Minute", None, selectors.clone()));
+    }
+    if let Some(n) = limits.tokens_per_minute.filter(|n| *n > 0) {
+        rules.push(limit_rule(n, "Minute", Some(token_cost()), selectors));
+    }
+    rules
+}
+
+/// Global rate limit rules, or None without limits: monthly tokens per
+/// client and in all, then per-minute limits per client and in all.
+fn token_limits(cr: &AIStack) -> Option<Vec<Value>> {
+    let spec = &cr.spec.gateway;
+    let mut rules = Vec::new();
+    for client in &spec.clients {
+        if let Some(n) = client.monthly_tokens.filter(|n| *n > 0) {
+            rules.push(limit_rule(n, "Month", Some(token_cost()), Some(client_selectors(client))));
         }
     }
     if let Some(n) = spec.monthly_tokens.filter(|n| *n > 0) {
-        rules.push(json!({"limit": {"requests": n, "unit": "Month"}, "cost": cost, "shared": true}));
+        rules.push(limit_rule(n, "Month", Some(token_cost()), None));
     }
-    for c in &spec.clients {
-        per_minute(&mut rules, Some(client_selector(c)), &c.per_minute);
+    for client in &spec.clients {
+        rules.extend(per_minute_rules(&client.per_minute, Some(client_selectors(client))));
     }
-    per_minute(&mut rules, None, &spec.rate_limit);
+    rules.extend(per_minute_rules(&spec.rate_limit, None));
     (!rules.is_empty()).then_some(rules)
 }
 
@@ -515,3 +614,4 @@ mod tests {
         assert!(rules[3].get("clientSelectors").is_none());
     }
 }
+

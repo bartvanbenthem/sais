@@ -29,6 +29,11 @@ pub const MODE_TEXT: &str = "text";
 pub const SCOPE_CLIENT: &str = "client";
 pub const SCOPE_SHARED: &str = "shared";
 
+/// Hits a search returns unless the config says otherwise.
+pub const DEFAULT_TOP_K: i64 = 8;
+/// Hits a search or recall returns at most.
+pub const MAX_TOP_K: i64 = 50;
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -118,13 +123,13 @@ impl Config {
     }
 
     pub fn defaults(&mut self) {
-        let r = &mut self.retrieval;
-        if r.table.is_empty() {
-            r.table = "mcp.documents".into();
-            r.own = true;
+        let retrieval = &mut self.retrieval;
+        if retrieval.table.is_empty() {
+            retrieval.table = "mcp.documents".into();
+            retrieval.own = true;
         }
-        if r.own {
-            r.columns = Columns {
+        if retrieval.own {
+            retrieval.columns = Columns {
                 id: "id".into(),
                 content: "content".into(),
                 title: "title".into(),
@@ -133,20 +138,20 @@ impl Config {
                 embedding: "embedding".into(),
             };
         }
-        if r.columns.id.is_empty() {
-            r.columns.id = "id".into();
+        if retrieval.columns.id.is_empty() {
+            retrieval.columns.id = "id".into();
         }
-        if r.columns.content.is_empty() {
-            r.columns.content = "content".into();
+        if retrieval.columns.content.is_empty() {
+            retrieval.columns.content = "content".into();
         }
-        if r.mode.is_empty() {
-            r.mode = MODE_HYBRID.into();
+        if retrieval.mode.is_empty() {
+            retrieval.mode = MODE_HYBRID.into();
         }
-        if r.top_k == 0 {
-            r.top_k = 8;
+        if retrieval.top_k == 0 {
+            retrieval.top_k = DEFAULT_TOP_K;
         }
-        if r.text_search_config.is_empty() {
-            r.text_search_config = "simple".into();
+        if retrieval.text_search_config.is_empty() {
+            retrieval.text_search_config = "simple".into();
         }
         if self.memory.table.is_empty() {
             self.memory.table = "mcp.memories".into();
@@ -159,43 +164,43 @@ impl Config {
     /// Checks what the SQL is built from: names are never quoted from
     /// untrusted input without passing these patterns.
     pub fn validate(&self) -> Result<(), String> {
-        let r = &self.retrieval;
-        if !QUALIFIED_NAME.is_match(&r.table) {
-            return Err(format!("retrieval.table {:?}: want schema.table, lowercase", r.table));
+        let retrieval = &self.retrieval;
+        if !QUALIFIED_NAME.is_match(&retrieval.table) {
+            return Err(format!("retrieval.table {:?}: want schema.table, lowercase", retrieval.table));
         }
         if !QUALIFIED_NAME.is_match(&self.memory.table) {
             return Err(format!("memory.table {:?}: want schema.table, lowercase", self.memory.table));
         }
-        let c = &r.columns;
-        for (field, col) in [("id", &c.id), ("content", &c.content), ("title", &c.title), ("source", &c.source),
-            ("metadata", &c.metadata), ("embedding", &c.embedding)]
+        let cols = &retrieval.columns;
+        for (field, column) in [("id", &cols.id), ("content", &cols.content), ("title", &cols.title), ("source", &cols.source),
+            ("metadata", &cols.metadata), ("embedding", &cols.embedding)]
         {
-            if !col.is_empty() && !COLUMN_NAME.is_match(col) {
-                return Err(format!("retrieval.columns.{field} {col:?}: not a column name"));
+            if !column.is_empty() && !COLUMN_NAME.is_match(column) {
+                return Err(format!("retrieval.columns.{field} {column:?}: not a column name"));
             }
         }
-        if !TS_CONFIG.is_match(&r.text_search_config) {
-            return Err(format!("retrieval.textSearchConfig {:?}: not a text search configuration", r.text_search_config));
+        if !TS_CONFIG.is_match(&retrieval.text_search_config) {
+            return Err(format!("retrieval.textSearchConfig {:?}: not a text search configuration", retrieval.text_search_config));
         }
-        if ![MODE_HYBRID, MODE_VECTOR, MODE_TEXT].contains(&r.mode.as_str()) {
-            return Err(format!("retrieval.mode {:?}: hybrid, vector or text", r.mode));
+        if ![MODE_HYBRID, MODE_VECTOR, MODE_TEXT].contains(&retrieval.mode.as_str()) {
+            return Err(format!("retrieval.mode {:?}: hybrid, vector or text", retrieval.mode));
         }
-        if r.mode != MODE_TEXT && self.embeddings.model.is_empty() {
+        if retrieval.mode != MODE_TEXT && self.embeddings.model.is_empty() {
             // Without a model there is nothing to compare vectors with.
-            return Err(format!("retrieval.mode {} needs embeddings.model", r.mode));
+            return Err(format!("retrieval.mode {} needs embeddings.model", retrieval.mode));
         }
-        if !(1..=50).contains(&r.top_k) {
-            return Err(format!("retrieval.topK {}: 1 to 50", r.top_k));
+        if !(1..=MAX_TOP_K).contains(&retrieval.top_k) {
+            return Err(format!("retrieval.topK {}: 1 to {MAX_TOP_K}", retrieval.top_k));
         }
-        if r.ingest && !r.own {
-            return Err(format!("retrieval.ingest is for the server's own table, not {}", r.table));
+        if retrieval.ingest && !retrieval.own {
+            return Err(format!("retrieval.ingest is for the server's own table, not {}", retrieval.table));
         }
         if ![SCOPE_CLIENT, SCOPE_SHARED].contains(&self.memory.scope.as_str()) {
             return Err(format!("memory.scope {:?}: client or shared", self.memory.scope));
         }
-        for (name, cl) in &self.clients {
-            if let Some(t) = cl.tools.iter().find(|t| !ALL_TOOLS.contains(&t.as_str())) {
-                return Err(format!("clients.{name}.tools: unknown tool {t:?}"));
+        for (name, client) in &self.clients {
+            if let Some(tool) = client.tools.iter().find(|t| !ALL_TOOLS.contains(&t.as_str())) {
+                return Err(format!("clients.{name}.tools: unknown tool {tool:?}"));
             }
         }
         Ok(())
@@ -219,12 +224,12 @@ impl Config {
     /// The tools client may call: the server's, narrowed to its list if it
     /// has one. A client the config doesn't list gets none.
     pub fn client_tools(&self, client: &str) -> Vec<&'static str> {
-        let Some(cl) = self.clients.get(client) else { return vec![] };
+        let Some(listed) = self.clients.get(client) else { return vec![] };
         let served = self.tools();
-        if cl.tools.is_empty() {
+        if listed.tools.is_empty() {
             return served;
         }
-        served.into_iter().filter(|t| cl.tools.iter().any(|c| c == t)).collect()
+        served.into_iter().filter(|tool| listed.tools.iter().any(|t| t == tool)).collect()
     }
 
     /// The server computes embeddings.

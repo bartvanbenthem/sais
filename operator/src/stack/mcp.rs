@@ -16,11 +16,11 @@ use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
 use serde_json::{Value, json};
 
 use super::apply::{Applier, STACK_LABEL};
-use super::{Part, database, gateway};
+use super::{Part, client_keys, database, gateway};
 use crate::api::AIStack;
 use crate::error::Result;
 use crate::external::{External, PodMonitor};
-use crate::util::{Crds, random_key, sha256_hex};
+use crate::util::{Crds, sha256_hex};
 
 pub const DEFAULT_IMAGE: &str = "ghcr.io/bartvanbenthem/sais-mcp:v0.1.0";
 /// The MCP server's client of the gateway, for embeddings.
@@ -46,35 +46,36 @@ pub struct Mcp {
     pub tools: Vec<String>,
 }
 
-pub struct Inputs<'a> {
-    pub image: &'a str,
+pub struct Inputs {
+    /// The sais-mcp image, unless the stack names another.
+    pub image: String,
     pub database_ready: bool,
     /// The gateway serves (the embeddings model's requests go there).
     pub gateway_enabled: bool,
 }
 
-pub async fn reconcile(ap: &mut Applier, cr: &AIStack, crds: &Crds, inputs: &Inputs<'_>) -> Result<Mcp> {
+impl Mcp {
+    fn without_server(part: Part) -> Self {
+        Mcp { part, keys: BTreeMap::new(), tools: vec![] }
+    }
+}
+
+pub async fn reconcile(ap: &mut Applier, cr: &AIStack, crds: &Crds, inputs: Inputs) -> Result<Mcp> {
     let spec = &cr.spec.mcp;
-    let empty = |part| Mcp { part, keys: BTreeMap::new(), tools: vec![] };
     if !spec.enabled {
-        return Ok(empty(Part::disabled()));
+        return Ok(Mcp::without_server(Part::disabled()));
     }
     if !cr.spec.database.enabled {
-        return Ok(empty(Part::failed("the MCP server needs the database (spec.database.enabled)")));
+        return Ok(Mcp::without_server(Part::failed("the MCP server needs the database (spec.database.enabled)")));
     }
     if spec.embeddings.is_some() && !inputs.gateway_enabled {
-        return Ok(empty(Part::failed("embeddings go through the gateway (spec.gateway.enabled)")));
+        return Ok(Mcp::without_server(Part::failed("embeddings go through the gateway (spec.gateway.enabled)")));
     }
     let name = name(&ap.stack);
     let tools = tools(cr);
 
-    // ---- keys: one per agent, generated once and kept
     let existing = ap.secret_data(&keys_secret(&ap.stack)).await?;
-    let keys: BTreeMap<String, String> = spec
-        .clients
-        .iter()
-        .map(|c| (c.name.clone(), existing.get(&c.name).filter(|k| !k.is_empty()).cloned().unwrap_or_else(|| random_key(40))))
-        .collect();
+    let keys = client_keys(&existing, spec.clients.iter().map(|c| c.name.clone()));
     ap.apply_secret(&keys_secret(&ap.stack), keys.clone()).await?;
 
     let cfg = serde_json::to_string_pretty(&config(cr, &ap.stack, &ap.ns))?;
@@ -89,40 +90,15 @@ pub async fn reconcile(ap: &mut Applier, cr: &AIStack, crds: &Crds, inputs: &Inp
         ("app.kubernetes.io/name".to_string(), "sais-mcp".to_string()),
         (STACK_LABEL.to_string(), ap.stack.clone()),
     ]);
-    let image = spec.image.as_deref().unwrap_or(inputs.image);
-    let deployment = deployment(cr, ap, &name, &selector, image, &cfg)?;
+    let image = spec.image.clone().unwrap_or(inputs.image);
+    let deployment = deployment(cr, ap, &name, &selector, &image, &cfg)?;
     let applied = ap.apply(deployment).await?;
-
-    ap.apply(Service {
-        metadata: ap.meta(&name),
-        spec: Some(serde_json::from_value(json!({
-            "type": "ClusterIP", "selector": selector,
-            "ports": [{"name": "http", "port": 80, "targetPort": "http", "appProtocol": "http"}],
-        }))?),
-        ..Default::default()
-    })
-    .await?;
+    apply_service(ap, &name, &selector).await?;
     if spec.replicas > 1 {
-        ap.apply(PodDisruptionBudget {
-            metadata: ap.meta(&name),
-            spec: Some(PodDisruptionBudgetSpec {
-                min_available: Some(IntOrString::Int(1)),
-                selector: Some(LabelSelector { match_labels: Some(selector.clone()), ..Default::default() }),
-                ..Default::default()
-            }),
-            ..Default::default()
-        })
-        .await?;
+        apply_disruption_budget(ap, &name, &selector).await?;
     }
     if cr.spec.monitoring.enabled && crds.has(PodMonitor::CRD) {
-        ap.apply(PodMonitor::new(ap.meta_with(&name, &cr.spec.monitoring.pod_monitor_labels), json!({
-            "selector": {"matchLabels": selector},
-            "podMetricsEndpoints": [{
-                "port": "metrics", "path": "/metrics", "interval": "30s",
-                "relabelings": [{"targetLabel": "server", "replacement": name}],
-                "metricRelabelings": [{"sourceLabels": ["__name__"], "regex": "sais_mcp_.*", "action": "keep"}],
-            }],
-        }))).await?;
+        ap.apply(PodMonitor::new(ap.meta_with(&name, &cr.spec.monitoring.pod_monitor_labels), pod_monitor(&name, &selector))).await?;
     }
 
     let ready_replicas = applied.status.and_then(|s| s.ready_replicas).unwrap_or(0);
@@ -136,6 +112,46 @@ pub async fn reconcile(ap: &mut Applier, cr: &AIStack, crds: &Crds, inputs: &Inp
         Part::waiting("waiting for the server's pods (database and tables)")
     };
     Ok(Mcp { part, keys, tools })
+}
+
+async fn apply_service(ap: &mut Applier, name: &str, selector: &BTreeMap<String, String>) -> Result<()> {
+    ap.apply(Service {
+        metadata: ap.meta(name),
+        spec: Some(serde_json::from_value(json!({
+            "type": "ClusterIP", "selector": selector,
+            "ports": [{"name": "http", "port": 80, "targetPort": "http", "appProtocol": "http"}],
+        }))?),
+        ..Default::default()
+    })
+    .await?;
+    Ok(())
+}
+
+/// Keeps one replica up through voluntary disruptions (node drains).
+async fn apply_disruption_budget(ap: &mut Applier, name: &str, selector: &BTreeMap<String, String>) -> Result<()> {
+    ap.apply(PodDisruptionBudget {
+        metadata: ap.meta(name),
+        spec: Some(PodDisruptionBudgetSpec {
+            min_available: Some(IntOrString::Int(1)),
+            selector: Some(LabelSelector { match_labels: Some(selector.clone()), ..Default::default() }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .await?;
+    Ok(())
+}
+
+/// The server's own metrics (sais_mcp_*), labelled with its name.
+fn pod_monitor(name: &str, selector: &BTreeMap<String, String>) -> Value {
+    json!({
+        "selector": {"matchLabels": selector},
+        "podMetricsEndpoints": [{
+            "port": "metrics", "path": "/metrics", "interval": "30s",
+            "relabelings": [{"targetLabel": "server", "replacement": name}],
+            "metricRelabelings": [{"sourceLabels": ["__name__"], "regex": "sais_mcp_.*", "action": "keep"}],
+        }],
+    })
 }
 
 fn deployment(cr: &AIStack, ap: &Applier, name: &str, selector: &BTreeMap<String, String>, image: &str, cfg: &str) -> Result<Deployment> {

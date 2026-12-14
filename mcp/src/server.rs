@@ -4,7 +4,7 @@
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
@@ -12,6 +12,7 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::time::{Interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use crate::keys::Keys;
@@ -21,6 +22,18 @@ use crate::tools::{ClientServer, Tools};
 
 /// The path the MCP endpoint is served at.
 pub const PATH: &str = "/mcp";
+
+/// The content type of /metrics.
+const OPENMETRICS: &str = "application/openmetrics-text; version=1.0.0; charset=utf-8";
+
+/// How often the store's readiness is checked (and it's prepared again).
+const PREPARE_INTERVAL: Duration = Duration::from_secs(10);
+/// How often rows stored without an embedding are embedded.
+const BACKFILL_INTERVAL: Duration = Duration::from_secs(30);
+/// Rows embedded per table per backfill.
+const BACKFILL_BATCH: i64 = 64;
+/// How often memories past their retention are deleted.
+const EXPIRE_INTERVAL: Duration = Duration::from_secs(3600);
 
 type Service = StreamableHttpService<ClientServer, NeverSessionManager>;
 
@@ -36,18 +49,20 @@ struct Api {
 impl Api {
     fn service(&self, client: &str) -> Service {
         let mut servers = self.servers.lock().unwrap();
-        servers.entry(client.to_string()).or_insert_with(|| {
-            let server = self.tools.server(client);
-            // Stateless: any replica answers any request, no session
-            // affinity needed. Clients reach it by the Service's name, so
-            // no Host allowlist.
-            let config = StreamableHttpServerConfig::default()
-                .with_legacy_session_mode(false)
-                .with_json_response(true)
-                .disable_allowed_hosts()
-                .with_cancellation_token(self.stop.child_token());
-            StreamableHttpService::new(move || Ok(server.clone()), Arc::new(NeverSessionManager::default()), config)
-        }).clone()
+        servers.entry(client.to_string()).or_insert_with(|| self.new_service(client)).clone()
+    }
+
+    fn new_service(&self, client: &str) -> Service {
+        let server = self.tools.server(client);
+        // Stateless: any replica answers any request, no session
+        // affinity needed. Clients reach it by the Service's name, so
+        // no Host allowlist.
+        let config = StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true)
+            .disable_allowed_hosts()
+            .with_cancellation_token(self.stop.child_token());
+        StreamableHttpService::new(move || Ok(server.clone()), Arc::new(NeverSessionManager::default()), config)
     }
 }
 
@@ -62,96 +77,115 @@ pub fn handler(tools: Arc<Tools>, keys: Arc<Keys>, ready: impl Fn() -> String + 
         .with_state(api)
 }
 
+/// The key in an Authorization: Bearer header, None without one.
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let token = value.strip_prefix("Bearer ").or_else(|| value.strip_prefix("bearer "))?.trim();
+    (!token.is_empty()).then_some(token)
+}
+
 async fn mcp(State(api): State<Arc<Api>>, req: Request) -> Response {
     // Keys don't expire by themselves: the composition revokes them.
-    let token = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
-        .map(str::trim);
-    let Some(client) = token.filter(|t| !t.is_empty()).and_then(|t| api.keys.client(t)) else {
+    let Some(client) = bearer_token(req.headers()).and_then(|token| api.keys.client(token)) else {
         return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")], "invalid token\n").into_response();
     };
     api.service(&client).handle(req).await.map(Body::new)
 }
 
 async fn readyz(State(api): State<Arc<Api>>) -> Response {
-    let p = (api.ready)();
-    if !p.is_empty() {
-        return (StatusCode::SERVICE_UNAVAILABLE, format!("{p}\n")).into_response();
+    let problem = (api.ready)();
+    if !problem.is_empty() {
+        return (StatusCode::SERVICE_UNAVAILABLE, format!("{problem}\n")).into_response();
     }
     "ok".into_response()
 }
 
 /// Serves /metrics.
-pub fn metrics_handler(m: Arc<Metrics>) -> Router {
-    Router::new().route("/metrics", get(move || {
-        let m = m.clone();
-        async move { ([(header::CONTENT_TYPE, "application/openmetrics-text; version=1.0.0; charset=utf-8")], m.encode()) }
-    }))
+pub fn metrics_handler(metrics: Arc<Metrics>) -> Router {
+    Router::new().route("/metrics", get(serve_metrics)).with_state(metrics)
 }
 
-/// Prepares the store, logging when its problem changes.
-async fn try_prepare(store: &Store, m: &Metrics, last: &mut String) {
-    let problem = match store.prepare().await {
-        Ok(()) => String::new(),
-        Err(e) => format!("{e:#}"),
-    };
-    if problem != *last {
-        if problem.is_empty() {
-            tracing::info!(dims = store.dims(), "ready");
-        } else {
-            tracing::warn!(problem, "not ready");
-        }
-        *last = problem.clone();
-    }
-    m.ready.set(problem.is_empty() as i64);
+async fn serve_metrics(State(metrics): State<Arc<Metrics>>) -> Response {
+    ([(header::CONTENT_TYPE, OPENMETRICS)], metrics.encode()).into_response()
 }
 
 /// Keeps the store ready until stop: prepares it until that works (and
 /// again when the database stops answering), embeds what was stored without
 /// an embedding, and expires old memories.
-pub async fn maintain(store: Arc<Store>, m: Arc<Metrics>, stop: CancellationToken) {
-    let every = |secs| {
-        let mut t = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(secs), Duration::from_secs(secs));
-        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        t
-    };
-    let (mut prepare, mut backfill, mut expire) = (every(10), every(30), every(3600));
-    let mut last = "not prepared yet".to_string();
-    try_prepare(&store, &m, &mut last).await;
+pub async fn maintain(store: Arc<Store>, metrics: Arc<Metrics>, stop: CancellationToken) {
+    let mut prepare = ticker(PREPARE_INTERVAL);
+    let mut backfill = ticker(BACKFILL_INTERVAL);
+    let mut expire = ticker(EXPIRE_INTERVAL);
+    let mut last_problem = "not prepared yet".to_string();
+    try_prepare(&store, &metrics, &mut last_problem).await;
     loop {
         tokio::select! {
             _ = stop.cancelled() => return,
-            _ = prepare.tick() => {
-                if !store.problem().is_empty() || store.ping().await.is_err() {
-                    try_prepare(&store, &m, &mut last).await;
-                }
-            }
-            _ = backfill.tick() => {
-                if !store.problem().is_empty() {
-                    continue;
-                }
-                match store.backfill(64).await {
-                    Err(e) => tracing::warn!(error = format!("{e:#}"), "backfilling embeddings"),
-                    Ok(0) => {}
-                    Ok(n) => {
-                        m.backfilled.inc_by(n as u64);
-                        tracing::info!(rows = n, "backfilled embeddings");
-                    }
-                }
-            }
-            _ = expire.tick() => {
-                if !store.problem().is_empty() {
-                    continue;
-                }
-                match store.expire().await {
-                    Err(e) => tracing::warn!(error = format!("{e:#}"), "expiring memories"),
-                    Ok(0) => {}
-                    Ok(n) => {
-                        m.expired.inc_by(n);
-                        tracing::info!(rows = n, "expired memories");
-                    }
-                }
-            }
+            _ = prepare.tick() => keep_prepared(&store, &metrics, &mut last_problem).await,
+            _ = backfill.tick() => backfill_embeddings(&store, &metrics).await,
+            _ = expire.tick() => expire_memories(&store, &metrics).await,
+        }
+    }
+}
+
+/// Ticks every period, the first one period from now; a late tick delays
+/// the next ones rather than bunching them.
+fn ticker(period: Duration) -> Interval {
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    ticker
+}
+
+/// Prepares the store again when it isn't ready or the database stopped answering.
+async fn keep_prepared(store: &Store, metrics: &Metrics, last_problem: &mut String) {
+    if !store.problem().is_empty() || store.ping().await.is_err() {
+        try_prepare(store, metrics, last_problem).await;
+    }
+}
+
+/// Prepares the store, logging when its problem changes.
+async fn try_prepare(store: &Store, metrics: &Metrics, last_problem: &mut String) {
+    let problem = match store.prepare().await {
+        Ok(()) => String::new(),
+        Err(e) => format!("{e:#}"),
+    };
+    if problem != *last_problem {
+        if problem.is_empty() {
+            tracing::info!(dims = store.dims(), "ready");
+        } else {
+            tracing::warn!(problem, "not ready");
+        }
+        *last_problem = problem.clone();
+    }
+    metrics.ready.set(problem.is_empty() as i64);
+}
+
+/// Embeds rows stored without an embedding, once the store is ready.
+async fn backfill_embeddings(store: &Store, metrics: &Metrics) {
+    if !store.problem().is_empty() {
+        return;
+    }
+    match store.backfill(BACKFILL_BATCH).await {
+        Err(e) => tracing::warn!(error = format!("{e:#}"), "backfilling embeddings"),
+        Ok(0) => {}
+        Ok(rows) => {
+            metrics.backfilled.inc_by(rows as u64);
+            tracing::info!(rows, "backfilled embeddings");
+        }
+    }
+}
+
+/// Deletes memories past their retention, once the store is ready.
+async fn expire_memories(store: &Store, metrics: &Metrics) {
+    if !store.problem().is_empty() {
+        return;
+    }
+    match store.expire().await {
+        Err(e) => tracing::warn!(error = format!("{e:#}"), "expiring memories"),
+        Ok(0) => {}
+        Ok(rows) => {
+            metrics.expired.inc_by(rows);
+            tracing::info!(rows, "expired memories");
         }
     }
 }

@@ -59,6 +59,9 @@ struct Args {
     debug: bool,
 }
 
+/// How often the clients' keys are read again.
+const KEYS_RELOAD_INTERVAL: Duration = Duration::from_secs(15);
+
 /// ":8080" listens on every interface.
 fn address(a: &str) -> String {
     if a.starts_with(':') { format!("0.0.0.0{a}") } else { a.to_string() }
@@ -83,61 +86,65 @@ async fn main() {
 
 async fn run(args: Args) -> Result<()> {
     let cfg = config::Config::load(&args.config).map_err(anyhow::Error::msg)?;
-    let db_url = std::env::var("DATABASE_URL").unwrap_or_default();
-    if db_url.is_empty() {
+    let database_url = std::env::var("DATABASE_URL").unwrap_or_default();
+    if database_url.is_empty() {
         bail!("DATABASE_URL is not set");
     }
-    let m = Arc::new(metrics::Metrics::new());
-    let mut embedder = embed::OpenAiEmbedder::new(std::env::var("OPENAI_BASE_URL").unwrap_or_default(),
-        std::env::var("OPENAI_API_KEY").unwrap_or_default(), cfg.embeddings.model.clone(), cfg.embeddings.dimensions);
-    if cfg.embeds() && embedder.base_url.is_empty() {
-        bail!("embeddings model {} needs OPENAI_BASE_URL", cfg.embeddings.model);
-    }
-    let observed = m.clone();
-    embedder.observe = Some(Box::new(move |outcome, d| observed.observe_embedding(outcome, d)));
+    let metrics = Arc::new(metrics::Metrics::new());
+    let embedder = embedder(&cfg, metrics.clone())?;
 
     let stop = CancellationToken::new();
-    let store = Arc::new(store::Store::new(&db_url, cfg.clone(), Arc::new(embedder))?);
+    let store = Arc::new(store::Store::new(&database_url, cfg.clone(), Arc::new(embedder))?);
     let keys = Arc::new(keys::Keys::new(&args.keys).context("keys")?);
-    tokio::spawn({
-        let (keys, stop) = (keys.clone(), stop.clone());
-        async move {
-            keys.watch(Duration::from_secs(15), stop, |e| tracing::warn!(error = %e, "reading keys")).await;
-        }
-    });
-    tokio::spawn(server::maintain(store.clone(), m.clone(), stop.clone()));
+    tokio::spawn(keys.clone().watch(KEYS_RELOAD_INTERVAL, stop.clone()));
+    tokio::spawn(server::maintain(store.clone(), metrics.clone(), stop.clone()));
 
     let audit = metrics::Audit::new(Box::new(std::io::stdout()), &cfg.server);
-    let tools = Arc::new(tools::Tools::new(cfg.clone(), store.clone(), m.clone(), audit, VERSION));
+    let tools = Arc::new(tools::Tools::new(cfg.clone(), store.clone(), metrics.clone(), audit, VERSION));
     let ready = {
         let store = store.clone();
         move || store.problem()
     };
     let api = server::handler(tools, keys.clone(), ready, stop.clone());
-    let mon = server::metrics_handler(m);
-    let api_listener = tokio::net::TcpListener::bind(address(&args.listen)).await.with_context(|| format!("listening on {}", args.listen))?;
-    let mon_listener = tokio::net::TcpListener::bind(address(&args.metrics)).await.with_context(|| format!("listening on {}", args.metrics))?;
+    let monitoring = server::metrics_handler(metrics);
+    let api_listener = listen(&args.listen).await?;
+    let monitoring_listener = listen(&args.metrics).await?;
     tracing::info!(server = cfg.server, namespace = cfg.namespace, site = cfg.site, tools = ?cfg.tools(),
         clients = keys.len(), version = VERSION, "serving");
 
-    let shutdown = {
-        let stop = stop.clone();
-        async move {
-            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
-            tokio::select! {
-                _ = term.recv() => {}
-                _ = tokio::signal::ctrl_c() => {}
-            }
-            stop.cancel();
-        }
-    };
-    tokio::spawn(shutdown);
-    let (a, b) = tokio::join!(
+    tokio::spawn(cancel_on_signal(stop.clone()));
+    let (api_served, monitoring_served) = tokio::join!(
         axum::serve(api_listener, api).with_graceful_shutdown(stop.clone().cancelled_owned()),
-        axum::serve(mon_listener, mon).with_graceful_shutdown(stop.clone().cancelled_owned()),
+        axum::serve(monitoring_listener, monitoring).with_graceful_shutdown(stop.clone().cancelled_owned()),
     );
     store.close().await;
-    a?;
-    b?;
+    api_served?;
+    monitoring_served?;
     Ok(())
+}
+
+/// The embeddings model's client, at OPENAI_BASE_URL (the AIStack's
+/// gateway), reporting each call to metrics.
+fn embedder(cfg: &config::Config, metrics: Arc<metrics::Metrics>) -> Result<embed::OpenAiEmbedder> {
+    let mut embedder = embed::OpenAiEmbedder::new(std::env::var("OPENAI_BASE_URL").unwrap_or_default(),
+        std::env::var("OPENAI_API_KEY").unwrap_or_default(), cfg.embeddings.model.clone(), cfg.embeddings.dimensions);
+    if cfg.embeds() && embedder.base_url.is_empty() {
+        bail!("embeddings model {} needs OPENAI_BASE_URL", cfg.embeddings.model);
+    }
+    embedder.observe = Some(Box::new(move |outcome, duration| metrics.observe_embedding(outcome, duration)));
+    Ok(embedder)
+}
+
+async fn listen(address_arg: &str) -> Result<tokio::net::TcpListener> {
+    tokio::net::TcpListener::bind(address(address_arg)).await.with_context(|| format!("listening on {address_arg}"))
+}
+
+/// Cancels stop on SIGTERM or Ctrl-C.
+async fn cancel_on_signal(stop: CancellationToken) {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+    stop.cancel();
 }
