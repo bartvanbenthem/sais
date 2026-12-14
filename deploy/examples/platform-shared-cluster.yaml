@@ -1,0 +1,36 @@
+# A cluster that already runs cert-manager, the Prometheus Operator and
+# CloudNativePG for other solutions: SAIS uses them as they are (External:
+# never installs, upgrades or uninstalls them, only checks their CRDs), and
+# installs the AI-specific operators itself, pinned and with a chart mirror.
+apiVersion: sais.cndev.nl/v1alpha1
+kind: AIPlatform
+metadata:
+  name: sais
+spec:
+  dependencies:
+    certManager:
+      mode: External
+    prometheusOperator:
+      mode: External
+    cnpg:
+      mode: External
+      namespace: postgres-operator     # where the platform team runs it
+    valkeyOperator:
+      mode: Managed
+    envoyGateway:
+      mode: Managed
+      version: v1.9.2
+      values:
+        deployment:
+          replicas: 2
+    agentRouter:
+      mode: Managed
+    kserve:
+      mode: Managed
+      repository: oci://registry.internal.example/kserve/charts   # an air-gapped mirror
+  gatewayClass:
+    name: sais
+  issuer:
+    create: false          # exposed gateways use the cluster's own ACME issuer
+    name: letsencrypt
+  uninstallOnDelete: false

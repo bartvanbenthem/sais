@@ -1,0 +1,75 @@
+# sais-operator: both controllers in one Deployment.
+#
+#   kubectl apply --server-side -f deploy/crds/
+#   kubectl apply -f deploy/operator.yaml
+#   kubectl apply -f deploy/examples/platform.yaml
+#
+# The platform controller installs operators with Helm (CRDs, ClusterRoles,
+# webhooks, Deployments in their own namespaces), which takes cluster-admin.
+# When the platform team installs the operators instead (every dependency
+# External), use operator-stacks-only.yaml: the stacks controller alone, with
+# a ClusterRole limited to what stacks create.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sais-system
+  labels: {app.kubernetes.io/part-of: sais}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sais-operator
+  namespace: sais-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: sais-operator-platform
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin   # helm installs operators: CRDs, RBAC, webhooks
+subjects:
+  - kind: ServiceAccount
+    name: sais-operator
+    namespace: sais-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sais-operator
+  namespace: sais-system
+  labels: {app.kubernetes.io/name: sais-operator, app.kubernetes.io/part-of: sais}
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app.kubernetes.io/name: sais-operator}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: sais-operator, app.kubernetes.io/part-of: sais}
+    spec:
+      serviceAccountName: sais-operator
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: operator
+          image: ghcr.io/bartvanbenthem/sais-operator:v0.1.0
+          env:
+            - {name: SAIS_CONTROLLERS, value: "platform,stacks"}
+            - {name: SAIS_LEADER_ELECTION_NAMESPACE, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
+            - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}
+            - {name: SAIS_LOG_JSON, value: "true"}
+            # helm's cache and config: the root filesystem is read-only
+            - {name: HOME, value: /tmp}
+          ports:
+            - {name: health, containerPort: 8080}
+            - {name: metrics, containerPort: 9090}
+          readinessProbe: {httpGet: {path: /readyz, port: health}, periodSeconds: 10}
+          livenessProbe: {httpGet: {path: /healthz, port: health}, periodSeconds: 20}
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {memory: 512Mi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - {name: tmp, emptyDir: {}}

@@ -1,0 +1,13 @@
+[workspace]
+members = ["operator", "mcp"]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/bartvanbenthem/sais"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1

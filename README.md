@@ -1,2 +1,202 @@
-# sais
-SAIS is a Kubernetes operator for the platform side of generative AI services and agents, on infrastructure you own.
+# SAIS
+<strong>Sovereign AI Services</strong>
+
+SAIS is a Kubernetes operator for the platform side of generative AI services and agents, on
+infrastructure you own. One operator, built in Rust on [koprs](https://github.com/bartvanbenthem/koprs),
+does two things:
+
+- **It installs the AI platform**: the operators the stacks build on (CloudNativePG, the Valkey
+  operator, Envoy Gateway, Agent Router, KServe, cert-manager, the Prometheus Operator), with Helm,
+  or it uses the ones the cluster already runs for other solutions.
+- **It runs AI stacks**: per AI service, a PostgreSQL with pgvector, a (semantic) cache,
+  self-hosted models on vLLM, a model gateway with a key per client, and an MCP server for agents,
+  wired together behind one connection Secret.
+
+| API (`sais.cndev.nl/v1alpha1`) | Scope | What |
+|---|---|---|
+| `AIPlatform` | cluster | The operators the platform builds on: per operator, installed by SAIS or provided by the cluster |
+| `AIStack` | namespace | One AI service's stack: `database`, `cache`, `models`, `gateway`, `mcp` |
+
+```yaml
+apiVersion: sais.cndev.nl/v1alpha1
+kind: AIStack
+metadata:
+  name: support-bot
+  namespace: demo
+spec:
+  cache:
+    mode: semantic
+  models:
+    - name: qwen3-8b
+      uri: hf://Qwen/Qwen3-8B
+      gpus: 1
+      fallbacks: [gpt-4o-mini]
+  gateway:
+    providers:
+      - name: gpt-4o-mini
+        endpoint: https://api.openai.com/v1
+        apiKeySecretRef: {name: openai}
+```
+
+The app reads Secret `support-bot-connection`: `DATABASE_URL` (and `DATABASE_HOST`, `_USER`, ...),
+`VALKEY_URL`, `OPENAI_BASE_URL` + `OPENAI_API_KEY` (the gateway, the app's own key) and `MCP_URL` +
+`MCP_API_KEY`.
+
+## What a stack is
+
+```text
+ app / agent ──▶ gateway  <stack>-gateway  (Envoy Gateway + Agent Router)
+      │            key per client, retries, fallbacks, token caps, access log
+      │              ├──▶ self-hosted models  <stack>-<model>  (vLLM on KServe, llm-d's InferencePool)
+      │              └──▶ providers           (OpenAI, Anthropic, Azure OpenAI, any OpenAI-compatible)
+      ├──▶ cache     <stack>-cache    (Valkey; semantic: valkey-search)
+      ├──▶ database  <stack>-db       (CloudNativePG, database app with pgvector)
+      └──▶ mcp       <stack>-mcp      (sais-mcp: knowledge base and agent memory as MCP tools)
+                        └── database, and embeddings through the gateway
+```
+
+| Part | Runs on | Objects (in the stack's namespace, owned by the AIStack) | Ready when |
+|---|---|---|---|
+| `database` | CloudNativePG | `Cluster` `<stack>-db` (image from ClusterImageCatalog `postgresql-standard-trixie`, tuned to its CPU and memory), `Database` `<stack>-db-app` with `vector` and `spec.database.extensions` | the Cluster's Ready condition |
+| `cache` | Valkey operator | Secret `<stack>-cache` (password, generated once), `ValkeyCluster` `<stack>-cache` | state Ready |
+| `models` | KServe | `LLMInferenceService` `<stack>-<model>` (vLLM; tensor parallel over its GPUs; llm-d scheduler with `prefixCacheAware`), with `tokenSecretRef` a token Secret and ServiceAccount | each server's Ready condition |
+| `gateway` | Envoy Gateway + Agent Router | `EnvoyProxy`, `Gateway`, `SecurityPolicy` (API keys, Secret `<stack>-gateway-keys`), `ClientTrafficPolicy`, `BackendTrafficPolicy` (retries, fallbacks), `AIGatewayRoute`, per provider `Backend` + `AIServiceBackend` (+ `BackendTLSPolicy`, + `BackendSecurityPolicy`); limits: a rate limit `BackendTrafficPolicy`; `expose`: a second Gateway on a LoadBalancer with a cert-manager `Certificate` | the Gateway is Programmed (and the external one has a certificate and address) |
+| `mcp` | sais-mcp | Secret `<stack>-mcp-keys` (a key per agent), ConfigMap, Deployment, Service, PodDisruptionBudget | a replica is ready (it checks the database and its tables) |
+| monitoring | Prometheus Operator | a `PodMonitor` per part (vLLM, Envoy and Agent Router's token metrics, Valkey, CNPG, sais-mcp) | |
+
+Every part is optional (`enabled: false`, or no `models`). A part whose operator isn't installed
+doesn't stop the others: its condition (`DatabaseReady`, `CacheReady`, `ModelsReady`,
+`GatewayReady`, `McpReady`) says which AIPlatform dependency to enable. Keys and passwords are
+generated once and kept. What the spec no longer asks for is deleted (koprs's garbage collection on
+the `sais.cndev.nl/stack` label); deleting the AIStack deletes the stack, data included.
+
+See [`deploy/examples/`](deploy/examples/) for a full stack, a minimal one, and both kinds of platform.
+
+## The platform: operators SAIS installs or shares
+
+Every dependency has a mode:
+
+| Mode | What SAIS does |
+|---|---|
+| `Auto` (default) | Uses the operator when its CRDs are there and SAIS's Helm release isn't (it belongs to someone else); installs it otherwise |
+| `Managed` | Installs and upgrades it with Helm: `helm upgrade --install`, waiting until it's ready, again whenever the chart, version or values change |
+| `External` | Never installs, upgrades or uninstalls it: checks its CRDs, and its configuration where SAIS relies on it, and reports it |
+| `Disabled` | Not used: the stack parts that need it say so in their status |
+
+So SAIS fits clusters that already run some of these operators for other solutions: a shared
+cert-manager, Prometheus Operator or CloudNativePG stays the platform team's (`Auto` finds them, or
+say `External`), and SAIS installs only what's missing. `namespace` says where an External operator
+runs (for the compatibility checks) or where a Managed one goes; `version` and `values` (merged over
+SAIS's defaults) tune a Managed one; `repository` points at a chart mirror for air-gapped sites.
+
+| Dependency | Charts (tested version) | Namespace | Requires | Needed for |
+|---|---|---|---|---|
+| `certManager` | cert-manager `v1.21.2` | cert-manager | | KServe's webhook certificate, exposed gateways |
+| `prometheusOperator` | kube-prometheus-stack `89.2.0` (operator only) | prometheus-operator-system | | PodMonitors |
+| `cnpg` | cloudnative-pg `0.29.1` (CNPG 1.30) | cnpg-system | | `database`, `mcp` |
+| `valkeyOperator` | valkey-operator `0.7.0` | valkey-operator-system | | `cache` |
+| `envoyGateway` | gateway-helm `v1.9.2` | envoy-gateway-system | | `gateway` |
+| `agentRouter` | ai-gateway-crds-helm, ai-gateway-helm `v1.2.0` | envoy-ai-gateway-system | envoyGateway | `gateway` |
+| `kserve` | kserve-llmisvc-crd, -resources, kserve-runtime-configs `v0.21.0` | kserve | certManager, envoyGateway | `models` |
+
+The AIPlatform installs them in that order, each once what it requires is ready, and reports each
+in `status.dependencies` (mode as resolved, phase, Helm releases with the hash of what was
+installed, compatibility warnings). Once a dependency is ready, whoever runs it, SAIS adds the
+platform-wide objects that go with it: the ClusterImageCatalog (CNPG), the GatewayClass `sais`
+(Envoy Gateway; `spec.gatewayClass`), a private CA ClusterIssuer `sais` (cert-manager; `spec.issuer`,
+or name your own ACME issuer). With a Managed Envoy Gateway it also runs `sais-ratelimit`, the
+Valkey that counts the gateways' token caps.
+
+Some things go together, and SAIS handles them:
+
+- **Envoy Gateway and Agent Router**: Envoy Gateway gets Agent Router's extension manager in its
+  values, pointed at Agent Router's namespace. An External Envoy Gateway must have it too: SAIS
+  checks `envoy-gateway-config` and warns when the extension manager, the Backend API or the rate
+  limit backend is missing.
+- **Envoy Gateway and KServe**: once KServe's InferencePool CRD is there, Envoy Gateway's values
+  gain InferencePool backends, and the changed values upgrade the release.
+- **KServe's webhook certificate**: SAIS restarts KServe's controller once the certificate is
+  issued, once per install or upgrade.
+
+One AIPlatform runs the platform (the oldest); `uninstallOnDelete: true` uninstalls SAIS's releases
+when it's deleted (never External ones, and only after the last AIStack is gone). The GPUs are the
+cluster's: the NVIDIA (or AMD) GPU Operator, so nodes offer `nvidia.com/gpu`.
+
+## Install
+
+```sh
+kubectl apply --server-side -f deploy/crds/
+kubectl apply -f deploy/operator.yaml                # both controllers (cluster-admin: it installs operators)
+kubectl apply -f deploy/examples/platform.yaml       # or platform-shared-cluster.yaml
+kubectl wait aiplatform/sais --for=condition=Ready --timeout=30m
+kubectl get aiplatform sais -o jsonpath='{range .status.dependencies[*]}{.name}{"\t"}{.resolved}{"\t"}{.phase}{"\t"}{.message}{"\n"}{end}'
+
+kubectl -n demo create secret generic openai --from-literal=apiKey=sk-...
+kubectl apply -f deploy/examples/stack.yaml
+kubectl -n demo get aistack support-bot -o wide
+```
+
+When the platform team installs the operators itself, run only the stacks controller, without Helm
+and without cluster-admin: [`deploy/operator-stacks-only.yaml`](deploy/operator-stacks-only.yaml)
+(`--controllers stacks`). It reads the GatewayClass and issuer from an AIPlatform if there is one.
+
+## MCP server
+
+[`mcp/`](mcp/README.md) is sais-mcp, the server every `spec.mcp` runs: the stack's database as a
+knowledge base (`search`, `fetch`; `add_document`, `delete_document` with `retrieval.ingest`) and its
+agents' memory (`remember`, `recall`, `forget`; per client, or `memory.scope: shared`), as MCP tools
+over streamable HTTP at `http://<stack>-mcp.<namespace>.svc/mcp`, `Authorization: Bearer <key>` with
+a key from `<stack>-mcp-keys`. Each client in `spec.mcp.clients` gets its own key and, with `tools`,
+a subset of the tools. Search is hybrid (pgvector and full-text) when `mcp.embeddings.model` names a
+model of the stack's gateway, which the server calls as its own client, `sais-mcp`.
+
+## Repository
+
+| Folder | What |
+|---|---|
+| [`operator/`](operator/) | sais-operator: the API ([`src/api/`](operator/src/api/)), the AIPlatform controller ([`src/platform/`](operator/src/platform/): the dependency catalog, Helm), the AIStack controller ([`src/stack/`](operator/src/stack/): one module per part) |
+| [`mcp/`](mcp/README.md) | sais-mcp, the MCP server |
+| [`deploy/`](deploy/) | CRDs (generated), the operator's manifests, examples |
+
+The operator uses koprs for everything it does with the API: its controllers (`ControllerBuilder`
+with leader election, health and metrics endpoints, graceful shutdown), server-side apply
+(`ensure_resource`), owner references, garbage collection, finalizers and status conditions. The
+other operators' kinds are thin typed resources ([`operator/src/external.rs`](operator/src/external.rs)),
+so SAIS doesn't depend on their crates.
+
+## Develop
+
+```sh
+cargo test                                     # unit tests (operator; sais-mcp without a database)
+cargo clippy --all-targets
+cargo run -p sais-operator -- crds > deploy/crds/crds.yaml   # after an API change
+make -C mcp test-db                            # sais-mcp against PostgreSQL with pgvector (podman)
+
+# against a cluster (your kubeconfig), with helm on the PATH:
+cargo run -p sais-operator -- --health-port 18080 --metrics-port 19090
+
+docker build -t ghcr.io/bartvanbenthem/sais-operator:v0.1.0 .
+docker build -f mcp/Dockerfile -t ghcr.io/bartvanbenthem/sais-mcp:v0.1.0 .
+```
+
+## From BASIS
+
+SAIS is the successor of BASIS's AI APIs, as one operator instead of Crossplane compositions and
+without the Backstage portal. What changed:
+
+- **No Crossplane**: the `AIStack` CRD and its controller replace the `GenAIStack`, `ModelServer`,
+  `ModelGateway`, `MCPServer`, `PostgresCluster` and `ValkeyCache` XRDs and function-basis. The
+  objects it creates are the same kinds with the same settings.
+- **One cluster**: the operator runs in the cluster the stacks run in. There are no control plane,
+  locations or Projects, and so no recovery site, geo replication, backups or Grafana per Project yet.
+- **Operators installed by the platform**: the `AIPlatform` replaces the manual steps of BASIS's
+  `deps/` guide, with the same releases, so a cluster set up that way is adopted as is.
+- **No portal**: teams and agents order stacks with `kubectl`, GitOps, or any tool that writes CRs.
+
+## Roadmap
+
+- Backups and point-in-time restore for the database (the Barman Cloud plugin as a dependency).
+- PrometheusRules and Grafana dashboards per part (BASIS's alerts).
+- A validating webhook (koprs-admission) for what the schema can't check, instead of the status.
+- Shared gateways and model servers across stacks.
+- A recovery site: a second cluster with a replica database and a standby gateway.

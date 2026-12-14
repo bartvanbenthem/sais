@@ -1,0 +1,17 @@
+# The smallest useful stack: a PostgreSQL with pgvector and an exact cache,
+# no gateway, no MCP server. Runs without GPUs and without Envoy Gateway.
+apiVersion: sais.cndev.nl/v1alpha1
+kind: AIStack
+metadata:
+  name: rag-db
+  namespace: demo
+spec:
+  database:
+    instances: 1
+    storage: 5Gi
+  cache:
+    mode: exact
+  gateway:
+    enabled: false
+  mcp:
+    enabled: false

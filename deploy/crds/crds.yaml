@@ -1,0 +1,1167 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: aiplatforms.sais.cndev.nl
+spec:
+  group: sais.cndev.nl
+  names:
+    kind: AIPlatform
+    plural: aiplatforms
+    shortNames:
+    - aiplatform
+    singular: aiplatform
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.conditions[?(@.type=='Ready')].status
+      name: Ready
+      type: string
+    - jsonPath: .status.conditions[?(@.type=='Ready')].message
+      name: Message
+      priority: 1
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for AIPlatformSpec via `CustomResource`
+        properties:
+          spec:
+            properties:
+              dependencies:
+                default:
+                  agentRouter:
+                    mode: Auto
+                  certManager:
+                    mode: Auto
+                  cnpg:
+                    mode: Auto
+                  envoyGateway:
+                    mode: Auto
+                  kserve:
+                    mode: Auto
+                  prometheusOperator:
+                    mode: Auto
+                  valkeyOperator:
+                    mode: Auto
+                description: The operators the platform builds on.
+                properties:
+                  agentRouter:
+                    default:
+                      mode: Auto
+                    description: |-
+                      Agent Router (formerly Envoy AI Gateway): model routing, provider
+                      keys, token accounting on Envoy Gateway.
+                    properties:
+                      mode:
+                        default: Auto
+                        enum:
+                        - Auto
+                        - Managed
+                        - External
+                        - Disabled
+                        type: string
+                      namespace:
+                        description: |-
+                          Where the operator runs (Managed), or runs already (External: used by
+                          the compatibility checks). SAIS's default namespace otherwise.
+                        nullable: true
+                        type: string
+                      repository:
+                        description: |-
+                          A mirror of the chart repository: an https Helm repository URL, or an
+                          `oci://` prefix the chart name is appended to. For air-gapped sites.
+                        nullable: true
+                        type: string
+                      values:
+                        description: Helm values for the main release, merged over SAIS's defaults.
+                        type: object
+                        x-kubernetes-preserve-unknown-fields: true
+                      version:
+                        description: |-
+                          The chart version of the dependency's main release (Managed); SAIS's
+                          tested version by default. Releases of one dependency that move
+                          together (KServe's, Agent Router's) follow it.
+                        nullable: true
+                        type: string
+                    type: object
+                  certManager:
+                    default:
+                      mode: Auto
+                    description: 'cert-manager: KServe''s webhook certificates, exposed gateways'' certificates.'
+                    properties:
+                      mode:
+                        default: Auto
+                        enum:
+                        - Auto
+                        - Managed
+                        - External
+                        - Disabled
+                        type: string
+                      namespace:
+                        description: |-
+                          Where the operator runs (Managed), or runs already (External: used by
+                          the compatibility checks). SAIS's default namespace otherwise.
+                        nullable: true
+                        type: string
+                      repository:
+                        description: |-
+                          A mirror of the chart repository: an https Helm repository URL, or an
+                          `oci://` prefix the chart name is appended to. For air-gapped sites.
+                        nullable: true
+                        type: string
+                      values:
+                        description: Helm values for the main release, merged over SAIS's defaults.
+                        type: object
+                        x-kubernetes-preserve-unknown-fields: true
+                      version:
+                        description: |-
+                          The chart version of the dependency's main release (Managed); SAIS's
+                          tested version by default. Releases of one dependency that move
+                          together (KServe's, Agent Router's) follow it.
+                        nullable: true
+                        type: string
+                    type: object
+                  cnpg:
+                    default:
+                      mode: Auto
+                    description: 'CloudNativePG: the stacks'' PostgreSQL with pgvector.'
+                    properties:
+                      mode:
+                        default: Auto
+                        enum:
+                        - Auto
+                        - Managed
+                        - External
+                        - Disabled
+                        type: string
+                      namespace:
+                        description: |-
+                          Where the operator runs (Managed), or runs already (External: used by
+                          the compatibility checks). SAIS's default namespace otherwise.
+                        nullable: true
+                        type: string
+                      repository:
+                        description: |-
+                          A mirror of the chart repository: an https Helm repository URL, or an
+                          `oci://` prefix the chart name is appended to. For air-gapped sites.
+                        nullable: true
+                        type: string
+                      values:
+                        description: Helm values for the main release, merged over SAIS's defaults.
+                        type: object
+                        x-kubernetes-preserve-unknown-fields: true
+                      version:
+                        description: |-
+                          The chart version of the dependency's main release (Managed); SAIS's
+                          tested version by default. Releases of one dependency that move
+                          together (KServe's, Agent Router's) follow it.
+                        nullable: true
+                        type: string
+                    type: object
+                  envoyGateway:
+                    default:
+                      mode: Auto
+                    description: 'Envoy Gateway: the Gateway API and the proxies of the stacks'' gateways.'
+                    properties:
+                      mode:
+                        default: Auto
+                        enum:
+                        - Auto
+                        - Managed
+                        - External
+                        - Disabled
+                        type: string
+                      namespace:
+                        description: |-
+                          Where the operator runs (Managed), or runs already (External: used by
+                          the compatibility checks). SAIS's default namespace otherwise.
+                        nullable: true
+                        type: string
+                      repository:
+                        description: |-
+                          A mirror of the chart repository: an https Helm repository URL, or an
+                          `oci://` prefix the chart name is appended to. For air-gapped sites.
+                        nullable: true
+                        type: string
+                      values:
+                        description: Helm values for the main release, merged over SAIS's defaults.
+                        type: object
+                        x-kubernetes-preserve-unknown-fields: true
+                      version:
+                        description: |-
+                          The chart version of the dependency's main release (Managed); SAIS's
+                          tested version by default. Releases of one dependency that move
+                          together (KServe's, Agent Router's) follow it.
+                        nullable: true
+                        type: string
+                    type: object
+                  kserve:
+                    default:
+                      mode: Auto
+                    description: |-
+                      KServe's LLMInferenceService controller (with llm-d's scheduler): the
+                      stacks' self-hosted models on vLLM.
+                    properties:
+                      mode:
+                        default: Auto
+                        enum:
+                        - Auto
+                        - Managed
+                        - External
+                        - Disabled
+                        type: string
+                      namespace:
+                        description: |-
+                          Where the operator runs (Managed), or runs already (External: used by
+                          the compatibility checks). SAIS's default namespace otherwise.
+                        nullable: true
+                        type: string
+                      repository:
+                        description: |-
+                          A mirror of the chart repository: an https Helm repository URL, or an
+                          `oci://` prefix the chart name is appended to. For air-gapped sites.
+                        nullable: true
+                        type: string
+                      values:
+                        description: Helm values for the main release, merged over SAIS's defaults.
+                        type: object
+                        x-kubernetes-preserve-unknown-fields: true
+                      version:
+                        description: |-
+                          The chart version of the dependency's main release (Managed); SAIS's
+                          tested version by default. Releases of one dependency that move
+                          together (KServe's, Agent Router's) follow it.
+                        nullable: true
+                        type: string
+                    type: object
+                  prometheusOperator:
+                    default:
+                      mode: Auto
+                    description: |-
+                      Prometheus Operator (kube-prometheus-stack without its own Prometheus,
+                      Alertmanager and Grafana): the stacks' PodMonitors.
+                    properties:
+                      mode:
+                        default: Auto
+                        enum:
+                        - Auto
+                        - Managed
+                        - External
+                        - Disabled
+                        type: string
+                      namespace:
+                        description: |-
+                          Where the operator runs (Managed), or runs already (External: used by
+                          the compatibility checks). SAIS's default namespace otherwise.
+                        nullable: true
+                        type: string
+                      repository:
+                        description: |-
+                          A mirror of the chart repository: an https Helm repository URL, or an
+                          `oci://` prefix the chart name is appended to. For air-gapped sites.
+                        nullable: true
+                        type: string
+                      values:
+                        description: Helm values for the main release, merged over SAIS's defaults.
+                        type: object
+                        x-kubernetes-preserve-unknown-fields: true
+                      version:
+                        description: |-
+                          The chart version of the dependency's main release (Managed); SAIS's
+                          tested version by default. Releases of one dependency that move
+                          together (KServe's, Agent Router's) follow it.
+                        nullable: true
+                        type: string
+                    type: object
+                  valkeyOperator:
+                    default:
+                      mode: Auto
+                    description: 'The Valkey operator (valkey-io): the stacks'' (semantic) caches.'
+                    properties:
+                      mode:
+                        default: Auto
+                        enum:
+                        - Auto
+                        - Managed
+                        - External
+                        - Disabled
+                        type: string
+                      namespace:
+                        description: |-
+                          Where the operator runs (Managed), or runs already (External: used by
+                          the compatibility checks). SAIS's default namespace otherwise.
+                        nullable: true
+                        type: string
+                      repository:
+                        description: |-
+                          A mirror of the chart repository: an https Helm repository URL, or an
+                          `oci://` prefix the chart name is appended to. For air-gapped sites.
+                        nullable: true
+                        type: string
+                      values:
+                        description: Helm values for the main release, merged over SAIS's defaults.
+                        type: object
+                        x-kubernetes-preserve-unknown-fields: true
+                      version:
+                        description: |-
+                          The chart version of the dependency's main release (Managed); SAIS's
+                          tested version by default. Releases of one dependency that move
+                          together (KServe's, Agent Router's) follow it.
+                        nullable: true
+                        type: string
+                    type: object
+                type: object
+              gatewayClass:
+                default:
+                  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+                  name: sais
+                description: |-
+                  The GatewayClass every AIStack's gateway uses. SAIS creates it once
+                  Envoy Gateway is there, whoever installed Envoy Gateway.
+                properties:
+                  controllerName:
+                    default: gateway.envoyproxy.io/gatewayclass-controller
+                    description: |-
+                      The Envoy Gateway controller that handles it. Change it only when an
+                      existing Envoy Gateway uses another controllerName.
+                    type: string
+                  name:
+                    default: sais
+                    description: Name of the GatewayClass (default sais).
+                    type: string
+                type: object
+              issuer:
+                default:
+                  create: true
+                  name: sais
+                description: |-
+                  A ClusterIssuer for exposed gateways' certificates: a private CA.
+                  Leave it off and name your own (ACME) issuer in `spec.gateway.expose.issuer`.
+                properties:
+                  create:
+                    default: true
+                    description: Create the private CA ClusterIssuer (needs cert-manager).
+                    type: boolean
+                  name:
+                    default: sais
+                    description: 'Its name: what `spec.gateway.expose.issuer` defaults to.'
+                    type: string
+                type: object
+              uninstallOnDelete:
+                default: false
+                description: |-
+                  On deletion of the AIPlatform, uninstall the Helm releases SAIS
+                  installed (never External ones). Off by default: deleting the
+                  AIPlatform then leaves every operator, and every stack, running.
+                type: boolean
+            type: object
+          status:
+            nullable: true
+            properties:
+              conditions:
+                default: []
+                items:
+                  description: |-
+                    A [`JsonSchema`]-compatible condition for use in CRD status fields.
+
+                    Mirrors the shape of `k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition`
+                    but derives [`JsonSchema`] so it can appear directly in `CustomResource`-derived
+                    status types without defining a local mirror type.
+
+                    `last_transition_time` is stored as an RFC 3339 string, which is what
+                    Kubernetes tooling expects and what `make_condition` / `From<Condition>`
+                    produce automatically.
+
+                    # Examples
+
+                    ```
+                    use koprs::status::{KoprsCondition, make_condition};
+
+                    let c: KoprsCondition = make_condition("Ready", "True", "Synced", "All good", None);
+                    assert_eq!(c.type_, "Ready");
+                    assert_eq!(c.status, "True");
+                    ```
+                  properties:
+                    lastTransitionTime:
+                      description: RFC 3339 timestamp of the last status transition.
+                      type: string
+                    message:
+                      description: Human-readable description of the condition.
+                      type: string
+                    observedGeneration:
+                      description: Generation of the CR observed when this condition was set.
+                      format: int64
+                      nullable: true
+                      type: integer
+                    reason:
+                      description: Machine-readable reason token, e.g. `"ConfigMapSynced"`.
+                      type: string
+                    status:
+                      description: '`"True"`, `"False"`, or `"Unknown"`.'
+                      type: string
+                    type:
+                      description: The condition type, e.g. `"Ready"`.
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              dependencies:
+                default: []
+                items:
+                  properties:
+                    message:
+                      default: ''
+                      type: string
+                    mode:
+                      description: The requested mode.
+                      enum:
+                      - Auto
+                      - Managed
+                      - External
+                      - Disabled
+                      type: string
+                    name:
+                      description: As in spec.dependencies (certManager, cnpg, ...).
+                      type: string
+                    namespace:
+                      description: Namespace the operator runs in.
+                      nullable: true
+                      type: string
+                    phase:
+                      description: |-
+                        Ready, Installing, Waiting (for another dependency), Missing (External
+                        without its CRDs), Failed or Disabled.
+                      type: string
+                    releases:
+                      description: 'Managed: SAIS''s Helm releases of it.'
+                      items:
+                        properties:
+                          appliedHash:
+                            description: 'Hash of chart, version and values last installed: a change upgrades.'
+                            type: string
+                          chart:
+                            type: string
+                          name:
+                            type: string
+                          namespace:
+                            type: string
+                          version:
+                            type: string
+                        required:
+                        - appliedHash
+                        - chart
+                        - name
+                        - namespace
+                        - version
+                        type: object
+                      type: array
+                    resolved:
+                      description: 'Who runs it: Managed (SAIS''s Helm releases), External, or Disabled.'
+                      enum:
+                      - Auto
+                      - Managed
+                      - External
+                      - Disabled
+                      type: string
+                    warnings:
+                      description: Compatibility findings for an External operator (warnings, not errors).
+                      items:
+                        type: string
+                      type: array
+                  required:
+                  - mode
+                  - name
+                  - phase
+                  - resolved
+                  type: object
+                type: array
+              observedGeneration:
+                format: int64
+                nullable: true
+                type: integer
+            type: object
+        required:
+        - spec
+        title: AIPlatform
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: aistacks.sais.cndev.nl
+spec:
+  group: sais.cndev.nl
+  names:
+    kind: AIStack
+    plural: aistacks
+    shortNames:
+    - aistack
+    singular: aistack
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.conditions[?(@.type=='Ready')].status
+      name: Ready
+      type: string
+    - jsonPath: .status.gateway.endpoint
+      name: Gateway
+      type: string
+    - jsonPath: .status.conditions[?(@.type=='Ready')].message
+      name: Message
+      priority: 1
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for AIStackSpec via `CustomResource`
+        properties:
+          spec:
+            properties:
+              cache:
+                default:
+                  cpu: 500m
+                  enabled: true
+                  evictionPolicy: allkeys-lru
+                  maxMemoryPercent: 75
+                  memory: 1Gi
+                  mode: semantic
+                  replicas: 0
+                  shards: 1
+                description: 'Valkey on the Valkey operator: ValkeyCluster `<name>-cache`.'
+                properties:
+                  cpu:
+                    default: 500m
+                    type: string
+                  enabled:
+                    default: true
+                    type: boolean
+                  evictionPolicy:
+                    default: allkeys-lru
+                    type: string
+                  maxMemoryPercent:
+                    default: 75
+                    description: maxmemory as a percentage of `memory`.
+                    format: int32
+                    type: integer
+                  memory:
+                    default: 1Gi
+                    type: string
+                  mode:
+                    default: semantic
+                    enum:
+                    - exact
+                    - semantic
+                    type: string
+                  replicas:
+                    default: 0
+                    description: Replicas per shard.
+                    format: int32
+                    type: integer
+                  shards:
+                    default: 1
+                    description: 'More than one makes it a cluster: clients need cluster mode (VALKEY_CLUSTER).'
+                    format: int32
+                    type: integer
+                type: object
+              database:
+                default:
+                  cpu: '1'
+                  enabled: true
+                  extensions: []
+                  imageCatalog: postgresql-standard-trixie
+                  instances: 2
+                  memory: 2Gi
+                  postgresVersion: 18
+                  storage: 10Gi
+                description: |-
+                  PostgreSQL on CloudNativePG, with pgvector: cluster `<name>-db`, database
+                  `app` owned by `app`.
+                properties:
+                  cpu:
+                    default: '1'
+                    type: string
+                  enabled:
+                    default: true
+                    type: boolean
+                  extensions:
+                    default: []
+                    description: Extensions created in the database; vector is always among them.
+                    items:
+                      type: string
+                    type: array
+                  imageCatalog:
+                    default: postgresql-standard-trixie
+                    description: |-
+                      The ClusterImageCatalog the image comes from (the AIPlatform creates
+                      postgresql-standard-trixie, whose images ship pgvector).
+                    type: string
+                  instances:
+                    default: 2
+                    description: 'PostgreSQL instances: a primary and its standbys.'
+                    format: int32
+                    type: integer
+                  memory:
+                    default: 2Gi
+                    type: string
+                  postgresVersion:
+                    default: 18
+                    format: int32
+                    type: integer
+                  storage:
+                    default: 10Gi
+                    type: string
+                  storageClass:
+                    nullable: true
+                    type: string
+                type: object
+              gateway:
+                default:
+                  clients:
+                  - name: apps
+                  enabled: true
+                  providers: []
+                  rateLimit: {}
+                  replicas: 2
+                  retry:
+                    attempts: 2
+                    retryOn:
+                    - 429
+                    - 500
+                    - 502
+                    - 503
+                    - 504
+                description: |-
+                  An OpenAI-compatible endpoint, `http://<name>-gateway.<namespace>.svc/v1`:
+                  Agent Router on Envoy Gateway, with a key per client.
+                properties:
+                  clients:
+                    default:
+                    - name: apps
+                    description: |-
+                      The gateway's clients, each with its own key in Secret
+                      `<name>-gateway-keys`. Default: one client, apps.
+                    items:
+                      properties:
+                        monthlyTokens:
+                          format: int64
+                          nullable: true
+                          type: integer
+                        name:
+                          type: string
+                        requestsPerMinute:
+                          format: int64
+                          nullable: true
+                          type: integer
+                        tokensPerMinute:
+                          format: int64
+                          nullable: true
+                          type: integer
+                      required:
+                      - name
+                      type: object
+                    type: array
+                  enabled:
+                    default: true
+                    type: boolean
+                  expose:
+                    description: A second gateway, `https://<hostname>/v1`, on a LoadBalancer.
+                    nullable: true
+                    properties:
+                      annotations:
+                        additionalProperties:
+                          type: string
+                        default: {}
+                        type: object
+                      hostname:
+                        type: string
+                      issuer:
+                        description: The cert-manager ClusterIssuer; the AIPlatform's issuer by default.
+                        nullable: true
+                        type: string
+                      loadBalancerSourceRanges:
+                        default: []
+                        items:
+                          type: string
+                        type: array
+                    required:
+                    - hostname
+                    type: object
+                  monthlyTokens:
+                    description: Token cap per month of all clients together.
+                    format: int64
+                    nullable: true
+                    type: integer
+                  providers:
+                    default: []
+                    description: 'Hosted models: OpenAI, Anthropic or any OpenAI-compatible endpoint.'
+                    items:
+                      properties:
+                        apiKeySecretRef:
+                          description: The provider's API key (key default apiKey). It stays in the platform.
+                          nullable: true
+                          properties:
+                            key:
+                              description: Defaults per field (see the field's documentation).
+                              nullable: true
+                              type: string
+                            name:
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        endpoint:
+                          description: The provider's base URL, e.g. https://api.openai.com/v1.
+                          type: string
+                        fallbacks:
+                          default: []
+                          items:
+                            type: string
+                          type: array
+                        name:
+                          description: The model name clients ask for.
+                          type: string
+                        schema:
+                          default: OpenAI
+                          enum:
+                          - OpenAI
+                          - Anthropic
+                          - AzureOpenAI
+                          type: string
+                        upstreamModel:
+                          description: The model name at the provider, when it differs from `name`.
+                          nullable: true
+                          type: string
+                      required:
+                      - endpoint
+                      - name
+                      type: object
+                    type: array
+                  rateLimit:
+                    default: {}
+                    description: Per-minute limits of all clients together.
+                    properties:
+                      requestsPerMinute:
+                        format: int64
+                        nullable: true
+                        type: integer
+                      tokensPerMinute:
+                        format: int64
+                        nullable: true
+                        type: integer
+                    type: object
+                  replicas:
+                    default: 2
+                    format: int32
+                    type: integer
+                  retry:
+                    default:
+                      attempts: 2
+                      retryOn:
+                      - 429
+                      - 500
+                      - 502
+                      - 503
+                      - 504
+                    properties:
+                      attempts:
+                        default: 2
+                        description: Attempts per model (and per fallback); 1 disables retries.
+                        format: int32
+                        type: integer
+                      perTryTimeout:
+                        nullable: true
+                        type: string
+                      retryOn:
+                        default:
+                        - 429
+                        - 500
+                        - 502
+                        - 503
+                        - 504
+                        items:
+                          format: int32
+                          type: integer
+                        type: array
+                    type: object
+                type: object
+              mcp:
+                default:
+                  clients:
+                  - name: agents
+                    tools: []
+                  cpu: 250m
+                  enabled: true
+                  memory: 256Mi
+                  memoryTools:
+                    enabled: true
+                    scope: client
+                  replicas: 2
+                  retrieval:
+                    enabled: true
+                    ingest: false
+                    textSearchConfig: simple
+                    topK: 8
+                description: |-
+                  sais-mcp: the stack's database as a knowledge base (search, fetch, ingest)
+                  and agent memory (remember, recall, forget), as MCP tools at
+                  `http://<name>-mcp.<namespace>.svc/mcp`. Needs the database.
+                properties:
+                  clients:
+                    default:
+                    - name: agents
+                      tools: []
+                    description: The agents, each with a key in `<name>-mcp-keys` and its tools (all by default).
+                    items:
+                      properties:
+                        name:
+                          type: string
+                        tools:
+                          default: []
+                          description: 'The tools it may call; empty: all.'
+                          items:
+                            type: string
+                          type: array
+                      required:
+                      - name
+                      type: object
+                    type: array
+                  cpu:
+                    default: 250m
+                    type: string
+                  embeddings:
+                    description: |-
+                      An embeddings model the gateway serves; without one, retrieval is
+                      full-text only.
+                    nullable: true
+                    properties:
+                      dimensions:
+                        format: int32
+                        nullable: true
+                        type: integer
+                      model:
+                        description: A model of the gateway (spec.models or spec.gateway.providers).
+                        type: string
+                    required:
+                    - model
+                    type: object
+                  enabled:
+                    default: true
+                    type: boolean
+                  image:
+                    nullable: true
+                    type: string
+                  memory:
+                    default: 256Mi
+                    type: string
+                  memoryTools:
+                    default:
+                      enabled: true
+                      scope: client
+                    properties:
+                      enabled:
+                        default: true
+                        type: boolean
+                      retentionDays:
+                        format: int32
+                        nullable: true
+                        type: integer
+                      scope:
+                        default: client
+                        description: client (each agent its own memories) or shared.
+                        type: string
+                    type: object
+                  replicas:
+                    default: 2
+                    format: int32
+                    type: integer
+                  retrieval:
+                    default:
+                      enabled: true
+                      ingest: false
+                      textSearchConfig: simple
+                      topK: 8
+                    properties:
+                      enabled:
+                        default: true
+                        type: boolean
+                      ingest:
+                        default: false
+                        description: add_document and delete_document tools.
+                        type: boolean
+                      mode:
+                        description: hybrid, vector or text; hybrid with embeddings, text without.
+                        nullable: true
+                        type: string
+                      textSearchConfig:
+                        default: simple
+                        type: string
+                      topK:
+                        default: 8
+                        format: int32
+                        type: integer
+                    type: object
+                type: object
+              models:
+                default: []
+                description: 'Self-hosted models: vLLM on KServe, served through the gateway.'
+                items:
+                  description: |-
+                    A self-hosted model: LLMInferenceService `<stack>-<name>` (vLLM), with
+                    llm-d's prefix-cache-aware routing. The gateway serves it as `name`.
+                  properties:
+                    args:
+                      default: []
+                      description: Extra `vllm serve` flags.
+                      items:
+                        type: string
+                      type: array
+                    cpu:
+                      default: '4'
+                      type: string
+                    fallbacks:
+                      default: []
+                      description: Models the gateway falls back to when this one fails.
+                      items:
+                        type: string
+                      type: array
+                    gpuResource:
+                      default: nvidia.com/gpu
+                      type: string
+                    gpus:
+                      default: 1
+                      description: GPUs per replica (tensor parallel over more than one); 0 runs vLLM's CPU image.
+                      format: int32
+                      type: integer
+                    image:
+                      description: Replaces KServe's vLLM image.
+                      nullable: true
+                      type: string
+                    memory:
+                      default: 16Gi
+                      type: string
+                    name:
+                      description: The model name clients ask for; a DNS label.
+                      type: string
+                    nodeSelector:
+                      additionalProperties:
+                        type: string
+                      default: {}
+                      type: object
+                    prefixCacheAware:
+                      default: true
+                      description: llm-d's endpoint picker in front of the replicas (an InferencePool).
+                      type: boolean
+                    replicas:
+                      default: 1
+                      format: int32
+                      type: integer
+                    tokenSecretRef:
+                      description: A Hugging Face token for gated models (key default HF_TOKEN).
+                      nullable: true
+                      properties:
+                        key:
+                          description: Defaults per field (see the field's documentation).
+                          nullable: true
+                          type: string
+                        name:
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    tolerations:
+                      default: []
+                      items:
+                        type: object
+                        x-kubernetes-preserve-unknown-fields: true
+                      type: array
+                    uri:
+                      description: 'Where vLLM loads it from: hf://org/model, s3://, pvc://, oci://.'
+                      type: string
+                  required:
+                  - name
+                  - uri
+                  type: object
+                type: array
+              monitoring:
+                default:
+                  enabled: true
+                  podMonitorLabels: {}
+                properties:
+                  enabled:
+                    default: true
+                    description: PodMonitors for every part (when the Prometheus Operator is there).
+                    type: boolean
+                  podMonitorLabels:
+                    additionalProperties:
+                      type: string
+                    default: {}
+                    description: Extra labels on the PodMonitors, for a Prometheus's podMonitorSelector.
+                    type: object
+                type: object
+            type: object
+          status:
+            nullable: true
+            properties:
+              cache:
+                nullable: true
+                properties:
+                  endpoint:
+                    type: string
+                  secret:
+                    type: string
+                required:
+                - endpoint
+                - secret
+                type: object
+              conditions:
+                default: []
+                description: |-
+                  Ready, and one per part: DatabaseReady, CacheReady, ModelsReady,
+                  GatewayReady, McpReady.
+                items:
+                  description: |-
+                    A [`JsonSchema`]-compatible condition for use in CRD status fields.
+
+                    Mirrors the shape of `k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition`
+                    but derives [`JsonSchema`] so it can appear directly in `CustomResource`-derived
+                    status types without defining a local mirror type.
+
+                    `last_transition_time` is stored as an RFC 3339 string, which is what
+                    Kubernetes tooling expects and what `make_condition` / `From<Condition>`
+                    produce automatically.
+
+                    # Examples
+
+                    ```
+                    use koprs::status::{KoprsCondition, make_condition};
+
+                    let c: KoprsCondition = make_condition("Ready", "True", "Synced", "All good", None);
+                    assert_eq!(c.type_, "Ready");
+                    assert_eq!(c.status, "True");
+                    ```
+                  properties:
+                    lastTransitionTime:
+                      description: RFC 3339 timestamp of the last status transition.
+                      type: string
+                    message:
+                      description: Human-readable description of the condition.
+                      type: string
+                    observedGeneration:
+                      description: Generation of the CR observed when this condition was set.
+                      format: int64
+                      nullable: true
+                      type: integer
+                    reason:
+                      description: Machine-readable reason token, e.g. `"ConfigMapSynced"`.
+                      type: string
+                    status:
+                      description: '`"True"`, `"False"`, or `"Unknown"`.'
+                      type: string
+                    type:
+                      description: The condition type, e.g. `"Ready"`.
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              connectionSecret:
+                description: 'The Secret the app reads: DATABASE_*, VALKEY_*, OPENAI_*, MCP_*.'
+                nullable: true
+                type: string
+              database:
+                nullable: true
+                properties:
+                  endpoint:
+                    type: string
+                  secret:
+                    type: string
+                required:
+                - endpoint
+                - secret
+                type: object
+              gateway:
+                nullable: true
+                properties:
+                  endpoint:
+                    type: string
+                  externalEndpoint:
+                    nullable: true
+                    type: string
+                  keysSecret:
+                    type: string
+                  models:
+                    items:
+                      type: string
+                    type: array
+                required:
+                - endpoint
+                - keysSecret
+                - models
+                type: object
+              mcp:
+                nullable: true
+                properties:
+                  endpoint:
+                    type: string
+                  keysSecret:
+                    type: string
+                  tools:
+                    items:
+                      type: string
+                    type: array
+                required:
+                - endpoint
+                - keysSecret
+                - tools
+                type: object
+              models:
+                default: []
+                items:
+                  properties:
+                    message:
+                      default: ''
+                      type: string
+                    name:
+                      type: string
+                    ready:
+                      type: boolean
+                  required:
+                  - name
+                  - ready
+                  type: object
+                type: array
+              observedGeneration:
+                format: int64
+                nullable: true
+                type: integer
+            type: object
+        required:
+        - spec
+        title: AIStack
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+

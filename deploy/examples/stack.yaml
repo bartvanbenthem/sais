@@ -1,0 +1,54 @@
+# A full stack: PostgreSQL with pgvector, a semantic cache, a self-hosted
+# model on vLLM, a hosted provider as fallback and for embeddings, the
+# gateway in front of both, and an MCP server for agents. The app reads
+# Secret support-bot-connection.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: demo
+---
+apiVersion: sais.cndev.nl/v1alpha1
+kind: AIStack
+metadata:
+  name: support-bot
+  namespace: demo
+spec:
+  database:
+    instances: 2
+    cpu: "1"
+    memory: 4Gi
+    storage: 20Gi
+  cache:
+    mode: semantic
+    memory: 2Gi
+  models:
+    - name: qwen3-8b
+      uri: hf://Qwen/Qwen3-8B
+      replicas: 1
+      gpus: 1
+      fallbacks: [gpt-4o-mini]
+  gateway:
+    providers:
+      - name: gpt-4o-mini
+        endpoint: https://api.openai.com/v1
+        apiKeySecretRef:
+          name: openai        # kubectl -n demo create secret generic openai --from-literal=apiKey=sk-...
+      - name: text-embedding-3-small
+        endpoint: https://api.openai.com/v1
+        apiKeySecretRef:
+          name: openai
+    clients:
+      - name: apps
+      - name: dev-laptop
+        tokensPerMinute: 20000
+        monthlyTokens: 5000000
+  mcp:
+    embeddings:
+      model: text-embedding-3-small
+      dimensions: 1536
+    retrieval:
+      ingest: true
+    clients:
+      - name: agents
+      - name: readers
+        tools: [search, fetch]

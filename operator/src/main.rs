@@ -1,0 +1,164 @@
+//! sais-operator: SAIS (Sovereign AI Services) on Kubernetes, built on koprs.
+//!
+//! Two controllers, in one binary or split over two deployments
+//! (`--controllers`):
+//!
+//! - `platform`: AIPlatform, the operators the stacks build on, installed with
+//!   Helm or taken from the cluster (needs cluster-admin when it installs).
+//! - `stacks`: AIStack, one AI service's stack in its namespace.
+//!
+//! `sais-operator crds` prints the CustomResourceDefinitions.
+
+mod api;
+mod error;
+mod external;
+mod platform;
+mod stack;
+mod util;
+
+use std::time::Duration;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use k8s_openapi::api::apps::v1::Deployment;
+use k8s_openapi::api::core::v1::{ConfigMap, Secret, Service};
+use kube::{Api, Client, CustomResourceExt};
+use tracing::info;
+
+use koprs::controller::{Context, ControllerBuilder, watcher};
+
+use crate::api::{AIPlatform, AIStack};
+use crate::platform::helm::Helm;
+
+/// What both controllers share.
+pub struct Shared {
+    pub helm: Helm,
+    /// The sais-mcp image MCP servers run, unless a stack names another.
+    pub mcp_image: String,
+}
+
+#[derive(Parser)]
+#[command(version, about = "SAIS (Sovereign AI Services): the AI platform operator")]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+    #[command(flatten)]
+    run: RunArgs,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Run the controllers (the default).
+    Run(RunArgs),
+    /// Print the CRDs (YAML) for kubectl apply.
+    Crds,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum Controller {
+    Platform,
+    Stacks,
+}
+
+#[derive(clap::Args, Clone)]
+struct RunArgs {
+    /// The controllers to run.
+    #[arg(long, value_delimiter = ',', default_value = "platform,stacks", env = "SAIS_CONTROLLERS")]
+    controllers: Vec<Controller>,
+    /// The helm binary (Helm 3 or 4).
+    #[arg(long, default_value = "helm", env = "SAIS_HELM")]
+    helm: String,
+    /// How long one Helm release may take to install.
+    #[arg(long, default_value = "600", env = "SAIS_HELM_TIMEOUT_SECONDS")]
+    helm_timeout_seconds: u64,
+    #[arg(long, default_value = stack::mcp::DEFAULT_IMAGE, env = "SAIS_MCP_IMAGE")]
+    mcp_image: String,
+    /// Namespace of the leader election leases; none: no leader election.
+    #[arg(long, env = "SAIS_LEADER_ELECTION_NAMESPACE")]
+    leader_election_namespace: Option<String>,
+    #[arg(long, default_value = "8080", env = "SAIS_HEALTH_PORT")]
+    health_port: u16,
+    #[arg(long, default_value = "9090", env = "SAIS_METRICS_PORT")]
+    metrics_port: u16,
+    /// Log as JSON lines.
+    #[arg(long, env = "SAIS_LOG_JSON")]
+    log_json: bool,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Some(Command::Crds) => {
+            for crd in [AIPlatform::crd(), AIStack::crd()] {
+                println!("---\n{}", serde_yaml::to_string(&crd)?);
+            }
+            Ok(())
+        }
+        Some(Command::Run(args)) => run(args).await,
+        None => run(cli.run).await,
+    }
+}
+
+async fn run(args: RunArgs) -> anyhow::Result<()> {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,kube=warn".into());
+    if args.log_json {
+        tracing_subscriber::fmt().json().with_env_filter(filter).init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
+    info!(controllers = ?args.controllers, version = env!("CARGO_PKG_VERSION"), "starting sais-operator");
+
+    let client = Client::try_default().await?;
+    let ctx = Context::with_data(client.clone(), Shared {
+        helm: Helm::new(args.helm.clone(), Duration::from_secs(args.helm_timeout_seconds)),
+        mcp_image: args.mcp_image.clone(),
+    });
+    let platform = args.controllers.contains(&Controller::Platform);
+    let stacks = args.controllers.contains(&Controller::Stacks);
+    if !platform && !stacks {
+        anyhow::bail!("--controllers: name platform, stacks or both");
+    }
+
+    // The health and metrics servers go with the stacks controller when it
+    // runs, else with the platform controller.
+    let platform_run = async {
+        if !platform {
+            return Ok(());
+        }
+        let mut b = ControllerBuilder::new(Api::<AIPlatform>::all(client.clone()))
+            .graceful_shutdown()
+            // One Helm operation at a time, and installs take minutes.
+            .concurrency(1)
+            .reconcile_timeout(Duration::from_secs(3600));
+        if !stacks {
+            b = b.health_port(args.health_port).metrics_port(args.metrics_port);
+        }
+        if let Some(ns) = &args.leader_election_namespace {
+            b = b.leader_election(ns.clone(), "sais-operator-platform");
+        }
+        b.run(platform::PlatformReconciler, ctx.clone()).await
+    };
+    let stacks_run = async {
+        if !stacks {
+            return Ok(());
+        }
+        let owned = || watcher::Config::default().labels("app.kubernetes.io/managed-by=sais-operator");
+        let mut b = ControllerBuilder::new(Api::<AIStack>::all(client.clone()))
+            .graceful_shutdown()
+            .health_port(args.health_port)
+            .metrics_port(args.metrics_port)
+            .reconcile_timeout(Duration::from_secs(300))
+            // Core kinds only: watching a third-party kind whose CRD isn't
+            // installed fails. Those are polled through the requeue.
+            .owns(Api::<Secret>::all(client.clone()), owned())
+            .owns(Api::<ConfigMap>::all(client.clone()), owned())
+            .owns(Api::<Service>::all(client.clone()), owned())
+            .owns(Api::<Deployment>::all(client.clone()), owned());
+        if let Some(ns) = &args.leader_election_namespace {
+            b = b.leader_election(ns.clone(), "sais-operator-stacks");
+        }
+        b.run(stack::StackReconciler, ctx.clone()).await
+    };
+    tokio::try_join!(platform_run, stacks_run)?;
+    Ok(())
+}

@@ -1,0 +1,15 @@
+# The platform: SAIS installs what the cluster doesn't have yet (Auto), and
+# uses what it has. One AIPlatform per cluster.
+apiVersion: sais.cndev.nl/v1alpha1
+kind: AIPlatform
+metadata:
+  name: sais
+spec:
+  dependencies:
+    certManager: {}          # mode: Auto (the default)
+    prometheusOperator: {}
+    cnpg: {}
+    valkeyOperator: {}
+    envoyGateway: {}
+    agentRouter: {}
+    kserve: {}               # set mode: Disabled on clusters without GPUs
