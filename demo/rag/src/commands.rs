@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -303,6 +303,10 @@ pub async fn ask(asked: String, model: String, k: usize) -> Result<()> {
         });
     let gateway = Gateway::from_env()?;
     let kb = Arc::new(McpClient::from_env()?);
+    // Search first: without hits the side-by-side shows nothing.
+    let hits = search(kb.clone(), question.question.clone(), k).await?;
+    require_hits(&hits)?;
+    let hits = full_hits(kb, hits).await?;
     println!("\nQUESTION\n{}\n", wrap(&question.question));
 
     println!("WITHOUT SAIS: {model} alone");
@@ -311,7 +315,6 @@ pub async fn ask(asked: String, model: String, k: usize) -> Result<()> {
         .await?;
     println!("{}\n", wrap(&alone));
 
-    let hits = full_hits(kb.clone(), search(kb, question.question.clone(), k).await?).await?;
     println!("WITH SAIS: {model} + company-docs (top {k})");
     let user = format!(
         "Company documents:\n\n{}Question: {}",
@@ -338,6 +341,19 @@ pub async fn ask(asked: String, model: String, k: usize) -> Result<()> {
         println!("\n{heading}\n{}", wrap(&question.gold_answer));
     }
     println!();
+    Ok(())
+}
+
+/// Fails when search found nothing. Hybrid search returns the nearest parts
+/// for any question, so no hits means the demo's dataset isn't loaded; the
+/// model would otherwise answer from no documents at all.
+fn require_hits(hits: &[Document]) -> Result<()> {
+    if hits.is_empty() {
+        bail!(
+            "company-docs has no documents of the demo's dataset: load them first \
+             (cargo run -q -- load, with the loader key; see README.md, Load)"
+        );
+    }
     Ok(())
 }
 
@@ -412,6 +428,12 @@ mod tests {
         let mut hit = Document::default();
         hit.metadata.insert("doc_id".into(), json!(doc_id));
         hit
+    }
+
+    #[test]
+    fn ask_requires_hits() {
+        assert!(require_hits(&[]).is_err());
+        assert!(require_hits(&[hit("dsid_a")]).is_ok());
     }
 
     #[test]

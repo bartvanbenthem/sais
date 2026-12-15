@@ -5,7 +5,7 @@
       "npm": "@ai-sdk/openai-compatible",
       "name": "SAIS (STACKIT AI Model Serving)",
       "options": {
-        "baseURL": "https://llm.203.0.113.10.nip.io/v1",
+        "baseURL": "https://llm.188.34.106.58.nip.io/v1",
         "apiKey": "{env:SAIS_API_KEY}"
       },
       "models": {

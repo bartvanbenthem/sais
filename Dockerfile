@@ -5,6 +5,8 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY operator/ operator/
 COPY mcp/ mcp/
+# workspace member: cargo needs its manifest to load the workspace
+COPY demo/rag/ demo/rag/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked -p sais-operator \
