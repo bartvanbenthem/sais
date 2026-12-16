@@ -6,7 +6,8 @@ ARG VERSION=dev
 COPY Cargo.toml Cargo.lock ./
 COPY mcp/ mcp/
 COPY operator/ operator/
-# workspace member: cargo needs its manifest to load the workspace
+# workspace members: cargo needs their manifests to load the workspace
+COPY agent/ agent/
 COPY demo/rag/ demo/rag/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \

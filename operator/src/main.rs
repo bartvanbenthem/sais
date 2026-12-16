@@ -1,14 +1,17 @@
 //! sais-operator: SAIS (Sovereign AI Services) on Kubernetes, built on koprs.
 //!
-//! Two controllers, in one binary or split over two deployments
+//! Three controllers, in one binary or split over deployments
 //! (`--controllers`):
 //!
 //! - `platform`: AIPlatform, the operators the stacks build on, installed with
 //!   Helm or taken from the cluster (needs cluster-admin when it installs).
 //! - `stacks`: AIStack, one AI service's stack in its namespace.
+//! - `agents`: AIAgent and AIAgentRun, coding agents on a stack: one
+//!   sandboxed Job per task.
 //!
 //! `sais-operator crds` prints the CustomResourceDefinitions.
 
+mod agent;
 mod api;
 mod error;
 mod external;
@@ -21,13 +24,14 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use k8s_openapi::api::apps::v1::Deployment;
+use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{ConfigMap, Secret, Service};
 use kube::{Api, Client, CustomResourceExt};
 use tracing::info;
 
 use koprs::controller::{Context, ControllerBuilder, watcher};
 
-use crate::api::{AIPlatform, AIStack};
+use crate::api::{AIAgent, AIAgentRun, AIPlatform, AIStack};
 use crate::platform::helm::Helm;
 
 /// What both controllers share.
@@ -35,6 +39,8 @@ pub struct Shared {
     pub helm: Helm,
     /// The sais-mcp image MCP servers run, unless a stack names another.
     pub mcp_image: String,
+    /// The sais-agent image of agent runs: the harness, and the clone.
+    pub agent_image: String,
 }
 
 #[derive(Parser)]
@@ -58,12 +64,13 @@ enum Command {
 enum Controller {
     Platform,
     Stacks,
+    Agents,
 }
 
 #[derive(clap::Args, Clone)]
 struct RunArgs {
     /// The controllers to run.
-    #[arg(long, value_delimiter = ',', default_value = "platform,stacks", env = "SAIS_CONTROLLERS")]
+    #[arg(long, value_delimiter = ',', default_value = "platform,stacks,agents", env = "SAIS_CONTROLLERS")]
     controllers: Vec<Controller>,
     /// The helm binary (Helm 3 or 4).
     #[arg(long, default_value = "helm", env = "SAIS_HELM")]
@@ -73,6 +80,8 @@ struct RunArgs {
     helm_timeout_seconds: u64,
     #[arg(long, default_value = stack::mcp::DEFAULT_IMAGE, env = "SAIS_MCP_IMAGE")]
     mcp_image: String,
+    #[arg(long, default_value = DEFAULT_AGENT_IMAGE, env = "SAIS_AGENT_IMAGE")]
+    agent_image: String,
     /// Namespace of the leader election leases; none: no leader election.
     #[arg(long, env = "SAIS_LEADER_ELECTION_NAMESPACE")]
     leader_election_namespace: Option<String>,
@@ -90,7 +99,7 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Some(Command::Crds) => {
-            for crd in [AIPlatform::crd(), AIStack::crd()] {
+            for crd in [AIPlatform::crd(), AIStack::crd(), AIAgent::crd(), AIAgentRun::crd()] {
                 println!("---\n{}", serde_yaml::to_string(&crd)?);
             }
             Ok(())
@@ -104,12 +113,23 @@ async fn main() -> anyhow::Result<()> {
 const PLATFORM_RECONCILE_TIMEOUT: Duration = Duration::from_secs(3600);
 /// How long one AIStack reconcile may take.
 const STACK_RECONCILE_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long one AIAgent or AIAgentRun reconcile may take.
+const AGENT_RECONCILE_TIMEOUT: Duration = Duration::from_secs(120);
+/// The sais-agent image, unless --agent-image names another.
+const DEFAULT_AGENT_IMAGE: &str = "ghcr.io/bartvanbenthem/sais-agent:v0.1.0";
 /// The label on every object the operator creates.
 const MANAGED_SELECTOR: &str = "app.kubernetes.io/managed-by=sais-operator";
 
 impl RunArgs {
     fn runs(&self, controller: Controller) -> bool {
         self.controllers.contains(&controller)
+    }
+
+    /// The controller that serves health and metrics: stacks, else platform,
+    /// else agents (one port each, one server).
+    fn serves_health(&self, controller: Controller) -> bool {
+        let host = [Controller::Stacks, Controller::Platform, Controller::Agents].into_iter().find(|candidate| self.runs(*candidate));
+        host == Some(controller)
     }
 }
 
@@ -126,19 +146,22 @@ async fn run(args: RunArgs) -> anyhow::Result<()> {
     let ctx = Context::with_data(client.clone(), Shared {
         helm: Helm::new(args.helm.clone(), Duration::from_secs(args.helm_timeout_seconds)),
         mcp_image: args.mcp_image.clone(),
+        agent_image: args.agent_image.clone(),
     });
-    if !args.runs(Controller::Platform) && !args.runs(Controller::Stacks) {
-        anyhow::bail!("--controllers: name platform, stacks or both");
+    if args.controllers.is_empty() {
+        anyhow::bail!("--controllers: name platform, stacks, agents or several");
     }
     tokio::try_join!(
         run_platform(args.clone(), client.clone(), ctx.clone()),
         run_stacks(args.clone(), client.clone(), ctx.clone()),
+        run_agents(args.clone(), client.clone(), ctx.clone()),
+        run_agent_runs(args.clone(), client.clone(), ctx.clone()),
     )?;
     Ok(())
 }
 
-/// The AIPlatform controller, when asked for. The health and metrics
-/// servers go with the stacks controller when it runs, else with this one.
+/// The AIPlatform controller, when asked for, with the health and metrics
+/// servers when the stacks controller doesn't run.
 async fn run_platform(args: RunArgs, client: Client, ctx: Arc<Context<Shared>>) -> anyhow::Result<()> {
     if !args.runs(Controller::Platform) {
         return Ok(());
@@ -148,7 +171,7 @@ async fn run_platform(args: RunArgs, client: Client, ctx: Arc<Context<Shared>>) 
         // One Helm operation at a time, and installs take minutes.
         .concurrency(1)
         .reconcile_timeout(PLATFORM_RECONCILE_TIMEOUT);
-    if !args.runs(Controller::Stacks) {
+    if args.serves_health(Controller::Platform) {
         builder = builder.health_port(args.health_port).metrics_port(args.metrics_port);
     }
     if let Some(ns) = &args.leader_election_namespace {
@@ -179,5 +202,41 @@ async fn run_stacks(args: RunArgs, client: Client, ctx: Arc<Context<Shared>>) ->
         builder = builder.leader_election(ns.clone(), "sais-operator-stacks");
     }
     builder.run(stack::StackReconciler, ctx).await?;
+    Ok(())
+}
+
+/// The AIAgent controller, when asked for.
+async fn run_agents(args: RunArgs, client: Client, ctx: Arc<Context<Shared>>) -> anyhow::Result<()> {
+    if !args.runs(Controller::Agents) {
+        return Ok(());
+    }
+    let mut builder = ControllerBuilder::new(Api::<AIAgent>::all(client))
+        .graceful_shutdown()
+        .reconcile_timeout(AGENT_RECONCILE_TIMEOUT);
+    if let Some(ns) = &args.leader_election_namespace {
+        builder = builder.leader_election(ns.clone(), "sais-operator-agents");
+    }
+    builder.run(agent::AgentReconciler, ctx).await?;
+    Ok(())
+}
+
+/// The AIAgentRun controller, when asked for: it follows its Jobs, and
+/// serves health and metrics when it's the only controller.
+async fn run_agent_runs(args: RunArgs, client: Client, ctx: Arc<Context<Shared>>) -> anyhow::Result<()> {
+    if !args.runs(Controller::Agents) {
+        return Ok(());
+    }
+    let owned = watcher::Config::default().labels(MANAGED_SELECTOR);
+    let mut builder = ControllerBuilder::new(Api::<AIAgentRun>::all(client.clone()))
+        .graceful_shutdown()
+        .reconcile_timeout(AGENT_RECONCILE_TIMEOUT)
+        .owns(Api::<Job>::all(client), owned);
+    if args.serves_health(Controller::Agents) {
+        builder = builder.health_port(args.health_port).metrics_port(args.metrics_port);
+    }
+    if let Some(ns) = &args.leader_election_namespace {
+        builder = builder.leader_election(ns.clone(), "sais-operator-agent-runs");
+    }
+    builder.run(agent::run::RunReconciler, ctx).await?;
     Ok(())
 }

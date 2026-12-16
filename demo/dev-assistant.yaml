@@ -42,6 +42,9 @@ spec:
       - name: opencode         # a developer's workstation
         tokensPerMinute: 400000
         monthlyTokens: 200000000
+      - name: coder            # the coding agent of demo/agent: its own key and limits
+        tokensPerMinute: 200000
+        monthlyTokens: 20000000
     # No retry.perTryTimeout: an agent's streamed answers take minutes.
     providers:
       # Chat models with tool calling, what an agent needs

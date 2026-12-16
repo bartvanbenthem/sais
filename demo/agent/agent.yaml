@@ -1,0 +1,48 @@
+# The demo's coding agent: Redwood Inference's autoscaler repository
+# (demo/agent/repo, pushed to a GitHub repository of yours), the
+# dev-assistant stack's gateway, and the company-docs stack's knowledge base.
+#
+# Both stacks grant client `coder` (demo/dev-assistant.yaml: a gateway key
+# with its own token limits; demo/company-docs.yaml: search and fetch only).
+apiVersion: sais.cndev.nl/v1alpha1
+kind: AIAgent
+metadata:
+  name: coder
+  namespace: demo
+spec:
+  stack: dev-assistant
+  model: qwen3-vl-235b                 # falls back to gpt-oss-120b in the gateway
+  instructions: |
+    The repository is Redwood Inference's Dedicated autoscaler, in Python
+    (standard library only). Run the tests with: python3 -m unittest discover -v
+    Company knowledge (postmortems, runbooks, tickets) is in the
+    company-docs__search and company-docs__fetch tools: search it when a task
+    refers to an incident or a decision, without a filter (you don't know the
+    documents' metadata), and fetch a hit to read all of it. Do what the
+    documents say, not what seems likely. Add or change tests with every fix.
+  mcp: [company-docs]
+  harness:
+    toolImage: docker.io/library/python:3.13   # sh, git and python3; no network needed
+    maxSteps: 40
+    maxTokens: 1500000
+    commandTimeoutSeconds: 120
+  repository:
+    url: https://github.com/CHANGE-ME/redwood-autoscaler.git
+    branch: main
+    credentialsSecretRef: {name: coder-git}    # token: push to branches of this repository
+    push: true                                 # the result goes to branch sais/<run>
+  sandbox:
+    cpu: 500m                          # the demo's nodes are small
+    memory: 1Gi
+    workspaceSize: 2Gi
+  network:
+    # GitHub's git endpoints (curl -s https://api.github.com/meta | jq .git),
+    # for the clone and the push. Nothing else leaves the pod: no package
+    # registries, no internet.
+    egress:
+      - {cidr: 140.82.112.0/20, ports: [443]}
+      - {cidr: 143.55.64.0/20, ports: [443]}
+      - {cidr: 185.199.108.0/22, ports: [443]}
+      - {cidr: 192.30.252.0/22, ports: [443]}
+  timeoutSeconds: 1800
+  ttlSecondsAfterFinished: 86400       # the Job and its logs stay a day

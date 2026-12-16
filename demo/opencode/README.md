@@ -58,6 +58,8 @@ What to show:
 - **Visible.** Every gateway request is a JSON line in the Envoy pods' logs (client, model, status,
   tokens), and every MCP tool call is a line in the MCP server's log. The PodMonitors put tokens per
   client, retries and `sais_mcp_tool_calls_total` in Prometheus.
+- **Agents the platform runs.** The same stacks also serve a coding agent that runs in the cluster,
+  sandboxed, one Job per task. See [a coding agent on SAIS](../agent/README.md).
 
 ## Setup (once)
 

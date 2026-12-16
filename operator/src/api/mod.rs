@@ -5,10 +5,14 @@
 //! - [`AIStack`] (namespaced): one AI service's stack: a PostgreSQL with
 //!   pgvector, a (semantic) cache, self-hosted models, a model gateway and an
 //!   MCP server, wired together behind one connection Secret.
+//! - [`AIAgent`] and [`AIAgentRun`] (namespaced): a coding agent on a stack,
+//!   and one task of it, run as a sandboxed Job.
 
+pub mod agent;
 pub mod platform;
 pub mod stack;
 
+pub use agent::*;
 pub use platform::*;
 pub use stack::*;
 

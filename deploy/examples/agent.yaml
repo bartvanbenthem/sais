@@ -1,0 +1,51 @@
+# A coding agent on the demo's stacks (demo/dev-assistant.yaml,
+# demo/company-docs.yaml), and one task for it.
+#
+# The stacks grant the keys: add client `coder` to dev-assistant's
+# spec.gateway.clients (its token limits apply to the agent) and to
+# company-docs's spec.mcp.clients (with tools [search, fetch]).
+#
+#   kubectl -n demo create secret generic coder-git --from-literal=token=<a token that can push branches>
+#   kubectl apply -f deploy/examples/agent.yaml
+#   kubectl -n demo get aiagent,airun -o wide
+#   kubectl -n demo logs job/fix-average -c harness     # the transcript and the patch
+apiVersion: sais.cndev.nl/v1alpha1
+kind: AIAgent
+metadata:
+  name: coder
+  namespace: demo
+spec:
+  stack: dev-assistant
+  model: qwen3-vl-235b
+  instructions: |
+    Run the tests with the project's own command before you finish.
+  mcp: [company-docs]                  # company-docs__search, company-docs__fetch
+  harness:
+    toolImage: docker.io/library/python:3.13   # the toolchain; needs sh and git
+    maxSteps: 40
+    maxTokens: 1000000
+  repository:
+    url: https://github.com/example/calc.git
+    branch: main
+    credentialsSecretRef: {name: coder-git}
+    push: true                         # the result goes to branch sais/<run>
+  sandbox:
+    cpu: "1"
+    memory: 2Gi
+    workspaceSize: 5Gi
+    # runtimeClassName: gvisor         # with a RuntimeClass that isolates from the node
+  network:
+    egress:
+      - {cidr: 140.82.112.0/20, ports: [443]}   # github.com, for the clone and the push
+  timeoutSeconds: 1800
+---
+apiVersion: sais.cndev.nl/v1alpha1
+kind: AIAgentRun
+metadata:
+  name: fix-average
+  namespace: demo
+spec:
+  agent: coder
+  task: |
+    The tests in test_calc.py fail. Fix calc.py so that all tests pass,
+    and keep the change small.

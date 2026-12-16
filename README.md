@@ -11,11 +11,15 @@ does two things:
 - **It runs AI stacks**: per AI service, a PostgreSQL with pgvector, a (semantic) cache,
   self-hosted models on vLLM, a model gateway with a key per client, and an MCP server for agents,
   wired together behind one connection Secret.
+- **It runs coding agents on a stack**: one sandboxed Job per task, with a built-in harness or your
+  own agent image, the stack's gateway and MCP tools, and the result pushed as a branch.
 
 | API (`sais.cndev.nl/v1alpha1`) | Scope | What |
 |---|---|---|
 | `AIPlatform` | cluster | The operators the platform builds on: per operator, installed by SAIS or provided by the cluster |
 | `AIStack` | namespace | One AI service's stack: `database`, `cache`, `models`, `gateway`, `mcp` |
+| `AIAgent` | namespace | A coding agent on a stack: model, harness or image, repository, sandbox, network |
+| `AIAgentRun` | namespace | One task of an agent: a Job, its outcome in the status |
 
 ```yaml
 apiVersion: sais.cndev.nl/v1alpha1
@@ -126,7 +130,7 @@ cluster's: the NVIDIA (or AMD) GPU Operator, so nodes offer `nvidia.com/gpu`.
 
 ```sh
 kubectl apply --server-side -f deploy/crds/
-kubectl apply -f deploy/operator.yaml                # both controllers (cluster-admin: it installs operators)
+kubectl apply -f deploy/operator.yaml                # all controllers (cluster-admin: it installs operators)
 kubectl apply -f deploy/examples/platform.yaml       # or platform-shared-cluster.yaml
 kubectl wait aiplatform/sais --for=condition=Ready --timeout=30m
 kubectl get aiplatform sais -o jsonpath='{range .status.dependencies[*]}{.name}{"\t"}{.resolved}{"\t"}{.phase}{"\t"}{.message}{"\n"}{end}'
@@ -138,10 +142,63 @@ kubectl -n demo get aistack support-bot -o wide
 
 For a full demo (OpenCode on a stack with STACKIT models, an agent knowledge base and RAG over a
 fictional company's documents), see [`demo/opencode/README.md`](demo/opencode/README.md).
+For coding agents the platform runs (a sandboxed run that fixes a bug from a postmortem in the
+company's knowledge base and pushes a branch), see [`demo/agent/README.md`](demo/agent/README.md).
 
-When the platform team installs the operators itself, run only the stacks controller, without Helm
-and without cluster-admin: [`deploy/operator-stacks-only.yaml`](deploy/operator-stacks-only.yaml)
-(`--controllers stacks`). It reads the GatewayClass and issuer from an AIPlatform if there is one.
+When the platform team installs the operators itself, run only the stacks and agents controllers,
+without Helm and without cluster-admin: [`deploy/operator-stacks-only.yaml`](deploy/operator-stacks-only.yaml)
+(`--controllers stacks,agents`). It reads the GatewayClass and issuer from an AIPlatform if there is one.
+
+## Coding agents
+
+An `AIAgent` is a template; each `AIAgentRun` is one task, run as a Job of its own. The agent uses a
+client its stack declares (`spec.gateway.clients`, and `spec.mcp.clients` of each stack in its
+`mcp`): the stack's owner grants the key, and the client's token limits apply to the agent.
+
+```yaml
+apiVersion: sais.cndev.nl/v1alpha1
+kind: AIAgent
+metadata: {name: coder, namespace: demo}
+spec:
+  stack: dev-assistant                 # declares client coder
+  model: qwen3-vl-235b
+  mcp: [company-docs]                  # MCP tools of these stacks, as client coder
+  harness: {toolImage: docker.io/library/python:3.13}
+  repository: {url: https://github.com/example/calc.git, credentialsSecretRef: {name: coder-git}}
+  network: {egress: [{cidr: 140.82.112.0/20, ports: [443]}]}
+---
+apiVersion: sais.cndev.nl/v1alpha1
+kind: AIAgentRun
+metadata: {name: fix-average, namespace: demo}
+spec:
+  agent: coder
+  task: The tests in test_calc.py fail. Fix calc.py so that all tests pass.
+```
+
+```text
+ AIAgentRun ──▶ ConfigMap <run>-config, NetworkPolicy <run>, Job <run>   (owned by the run)
+                 pod:  init install, init clone ──▶ sidecar sandbox (tool image) ◀─ socket ─▶ harness
+ status: phase, ending, summary, branch sais/<run>, commit, changedFiles, steps, tokens
+```
+
+- **Harness (built in)**: [`agent/`](agent/README.md), sais-agent. The harness container holds the
+  gateway key, the MCP keys and the git token. The sandbox, a sidecar in your tool image (the
+  project's toolchain), holds none of them and is where every file operation and command the model
+  asks for runs. The harness takes only output and the final patch back, applies the patch to its
+  own clone, and pushes branch `sais/<run>`. Limits: `harness.maxSteps`, `maxTokens`,
+  `commandTimeoutSeconds`, `maxOutputBytes`, and the run's `timeoutSeconds`.
+- **Your own image** (`spec.image`): the clone, then your image in `/workspace` with `SAIS_TASK`,
+  `OPENAI_BASE_URL`/`OPENAI_API_KEY`, `MCP_URL`/`MCP_API_KEY` (the first stack of `mcp`), and with
+  `repository.push` `GIT_TOKEN` and `SAIS_PUSH_BRANCH`. Its termination message becomes the summary.
+- **Isolation**: non-root containers without privileges, no service account token, a RuntimeClass
+  when `sandbox.runtimeClassName` names one (gVisor, Kata), and a NetworkPolicy: nothing in; out only
+  DNS, the stack's gateway, the `mcp` stacks' servers, `network.egress`, and with
+  `network.internet` public addresses (never private, shared or link-local ranges).
+- **Runs are final**: the Job is created once from the agent as it is then, never retried
+  (`backoffLimit: 0`: a second attempt could push twice), and kept `ttlSecondsAfterFinished` with
+  its logs (`kubectl logs job/<run> -c harness`: the transcript and the patch).
+
+See [`deploy/examples/agent.yaml`](deploy/examples/agent.yaml).
 
 ## MCP server
 
@@ -157,10 +214,11 @@ model of the stack's gateway, which the server calls as its own client, `sais-mc
 
 | Folder | What |
 |---|---|
-| [`operator/`](operator/) | sais-operator: the API ([`src/api/`](operator/src/api/)), the AIPlatform controller ([`src/platform/`](operator/src/platform/): the dependency catalog, Helm), the AIStack controller ([`src/stack/`](operator/src/stack/): one module per part) |
+| [`operator/`](operator/) | sais-operator: the API ([`src/api/`](operator/src/api/)), the AIPlatform controller ([`src/platform/`](operator/src/platform/): the dependency catalog, Helm), the AIStack controller ([`src/stack/`](operator/src/stack/): one module per part), the AIAgent and AIAgentRun controllers ([`src/agent/`](operator/src/agent/)) |
 | [`mcp/`](mcp/README.md) | sais-mcp, the MCP server |
+| [`agent/`](agent/README.md) | sais-agent, the coding-agent harness and its sandbox |
 | [`deploy/`](deploy/) | CRDs (generated), the operator's manifests, examples |
-| [`demo/`](demo/opencode/README.md) | OpenCode on SAIS with STACKIT AI Model Serving, and [RAG over company knowledge](demo/rag/README.md) (`kb`, a Rust CLI) |
+| [`demo/`](demo/opencode/README.md) | OpenCode on SAIS with STACKIT AI Model Serving, [RAG over company knowledge](demo/rag/README.md) (`kb`, a Rust CLI), and [a coding agent on SAIS](demo/agent/README.md) |
 
 The operator uses koprs for everything it does with the API: its controllers (`ControllerBuilder`
 with leader election, health and metrics endpoints, graceful shutdown), server-side apply
@@ -171,7 +229,7 @@ so SAIS doesn't depend on their crates.
 ## Develop
 
 ```sh
-cargo test                                     # unit tests (operator, demo kb; sais-mcp without a database)
+cargo test                                     # unit tests (operator, sais-agent, demo kb; sais-mcp without a database)
 cargo clippy --all-targets
 cargo run -p sais-operator -- crds > deploy/crds/crds.yaml   # after an API change
 make -C mcp test-db                            # sais-mcp against PostgreSQL with pgvector (podman)
@@ -179,23 +237,10 @@ make -C mcp test-db                            # sais-mcp against PostgreSQL wit
 # against a cluster (your kubeconfig), with helm on the PATH:
 cargo run -p sais-operator -- --health-port 18080 --metrics-port 19090
 
-docker build -t ghcr.io/bartvanbenthem/sais-operator:v0.1.0 .
-docker build -f mcp/Dockerfile -t ghcr.io/bartvanbenthem/sais-mcp:v0.1.0 .
+docker build -t ghcr.io/bartvanbenthem/sais-operator:v0.2.0 .
+docker build -f mcp/Dockerfile -t ghcr.io/bartvanbenthem/sais-mcp:v0.1.1 .
+docker build -f agent/Dockerfile -t ghcr.io/bartvanbenthem/sais-agent:v0.1.0 .
 ```
-
-## From BASIS
-
-SAIS is the successor of BASIS's AI APIs, as one operator instead of Crossplane compositions and
-without the Backstage portal. What changed:
-
-- **No Crossplane**: the `AIStack` CRD and its controller replace the `GenAIStack`, `ModelServer`,
-  `ModelGateway`, `MCPServer`, `PostgresCluster` and `ValkeyCache` XRDs and function-basis. The
-  objects it creates are the same kinds with the same settings.
-- **One cluster**: the operator runs in the cluster the stacks run in. There are no control plane,
-  locations or Projects, and so no recovery site, geo replication, backups or Grafana per Project yet.
-- **Operators installed by the platform**: the `AIPlatform` replaces the manual steps of BASIS's
-  `deps/` guide, with the same releases, so a cluster set up that way is adopted as is.
-- **No portal**: teams and agents order stacks with `kubectl`, GitOps, or any tool that writes CRs.
 
 ## Roadmap
 

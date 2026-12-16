@@ -1165,3 +1165,428 @@ spec:
     subresources:
       status: {}
 
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: aiagents.sais.cndev.nl
+spec:
+  group: sais.cndev.nl
+  names:
+    kind: AIAgent
+    plural: aiagents
+    shortNames:
+    - aiagent
+    singular: aiagent
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.conditions[?(@.type=='Ready')].status
+      name: Ready
+      type: string
+    - jsonPath: .spec.stack
+      name: Stack
+      type: string
+    - jsonPath: .spec.model
+      name: Model
+      type: string
+    - jsonPath: .status.conditions[?(@.type=='Ready')].message
+      name: Message
+      priority: 1
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for AIAgentSpec via `CustomResource`
+        properties:
+          spec:
+            properties:
+              client:
+                description: |-
+                  The agent's client in the stack: a name in its spec.gateway.clients and,
+                  for MCP tools, spec.mcp.clients. Default: the agent's name.
+                nullable: true
+                type: string
+              harness:
+                default:
+                  commandTimeoutSeconds: 600
+                  maxOutputBytes: 16384
+                  maxSteps: 50
+                  maxTokens: 2000000
+                  toolImage: docker.io/library/buildpack-deps:trixie
+                description: The built-in harness (sais-agent); ignored with `image`.
+                properties:
+                  commandTimeoutSeconds:
+                    default: 600
+                    description: The longest one command may take.
+                    format: int64
+                    type: integer
+                  maxOutputBytes:
+                    default: 16384
+                    description: The most of one tool's output that goes back to the model.
+                    format: int64
+                    type: integer
+                  maxSteps:
+                    default: 50
+                    description: Model calls in one run.
+                    format: int32
+                    type: integer
+                  maxTokens:
+                    default: 2000000
+                    description: Tokens in one run, as the gateway counts them.
+                    format: int64
+                    type: integer
+                  toolImage:
+                    default: docker.io/library/buildpack-deps:trixie
+                    description: |-
+                      The image commands run in: the project's toolchain. It needs sh, and
+                      git for the result.
+                    type: string
+                type: object
+              image:
+                description: |-
+                  Your own agent instead of the harness: an image that reads SAIS_TASK,
+                  works in /workspace, and reaches the gateway and MCP through
+                  OPENAI_BASE_URL/OPENAI_API_KEY and MCP_URL/MCP_API_KEY.
+                nullable: true
+                type: string
+              instructions:
+                default: ''
+                description: The agent's own instructions, after the harness's.
+                type: string
+              mcp:
+                default: []
+                description: |-
+                  Stacks (in this namespace) whose MCP tools the agent gets, with its
+                  client's key there. Default: none.
+                items:
+                  type: string
+                type: array
+              model:
+                description: The model, as the stack's gateway serves it.
+                type: string
+              network:
+                default:
+                  egress: []
+                  internet: false
+                description: |-
+                  Where the run's pod may connect. Always: DNS, the stack's gateway, and
+                  the MCP servers of `mcp`. Nothing may connect to it.
+                properties:
+                  egress:
+                    default: []
+                    description: Address ranges besides, e.g. the git host's.
+                    items:
+                      properties:
+                        cidr:
+                          description: An IPv4 or IPv6 range.
+                          type: string
+                        ports:
+                          default: []
+                          description: 'TCP ports; empty: all.'
+                          items:
+                            format: int32
+                            type: integer
+                          type: array
+                      required:
+                      - cidr
+                      type: object
+                    type: array
+                  internet:
+                    default: false
+                    description: |-
+                      Any public address (package registries, the git host); never the
+                      cluster's or the cloud's private ranges.
+                    type: boolean
+                type: object
+              repository:
+                description: The repository the agent works on; without one, an empty workspace.
+                nullable: true
+                properties:
+                  branch:
+                    default: main
+                    description: The branch the agent starts from (a run may name another).
+                    type: string
+                  credentialsSecretRef:
+                    description: |-
+                      A Secret in this namespace with `token` (and optionally `username`,
+                      default x-access-token), to clone a private repository and to push.
+                    nullable: true
+                    properties:
+                      name:
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  push:
+                    default: true
+                    description: Push the result as branch sais/<run>. The base branch is never pushed to.
+                    type: boolean
+                  url:
+                    description: An https URL.
+                    type: string
+                required:
+                - url
+                type: object
+              sandbox:
+                default:
+                  cpu: '2'
+                  env: []
+                  memory: 4Gi
+                  nodeSelector: {}
+                  runAsUser: 1000
+                  tolerations: []
+                  workspaceSize: 10Gi
+                description: 'The run''s pod: what it may use, and how it''s isolated.'
+                properties:
+                  cpu:
+                    default: '2'
+                    description: The sandbox's (or your image's) CPU.
+                    type: string
+                  env:
+                    default: []
+                    description: Environment of the sandbox (or your image), e.g. CARGO_HOME.
+                    items:
+                      properties:
+                        name:
+                          type: string
+                        value:
+                          default: ''
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    type: array
+                  memory:
+                    default: 4Gi
+                    type: string
+                  nodeSelector:
+                    additionalProperties:
+                      type: string
+                    default: {}
+                    type: object
+                  runAsUser:
+                    default: 1000
+                    description: The user every container runs as; never root.
+                    format: int64
+                    type: integer
+                  runtimeClassName:
+                    description: A RuntimeClass that isolates the pod from the node (gVisor, Kata).
+                    nullable: true
+                    type: string
+                  tolerations:
+                    default: []
+                    items:
+                      type: object
+                      x-kubernetes-preserve-unknown-fields: true
+                    type: array
+                  workspaceSize:
+                    default: 10Gi
+                    description: The workspace's size limit (an emptyDir).
+                    type: string
+                type: object
+              stack:
+                description: The AIStack (in this namespace) whose gateway the agent's model calls go through.
+                type: string
+              timeoutSeconds:
+                default: 3600
+                description: The longest a run may take (the Job's activeDeadlineSeconds).
+                format: int64
+                type: integer
+              ttlSecondsAfterFinished:
+                default: 86400
+                description: How long a finished run's Job (and its logs) is kept.
+                format: int32
+                type: integer
+            required:
+            - model
+            - stack
+            type: object
+          status:
+            nullable: true
+            properties:
+              conditions:
+                default: []
+                description: 'Ready: the stack serves the agent''s client, so runs can start.'
+                items:
+                  description: |-
+                    A [`JsonSchema`]-compatible condition for use in CRD status fields.
+
+                    Mirrors the shape of `k8s_openapi::apimachinery::pkg::apis::meta::v1::Condition`
+                    but derives [`JsonSchema`] so it can appear directly in `CustomResource`-derived
+                    status types without defining a local mirror type.
+
+                    `last_transition_time` is stored as an RFC 3339 string, which is what
+                    Kubernetes tooling expects and what `make_condition` / `From<Condition>`
+                    produce automatically.
+
+                    # Examples
+
+                    ```
+                    use koprs::status::{KoprsCondition, make_condition};
+
+                    let c: KoprsCondition = make_condition("Ready", "True", "Synced", "All good", None);
+                    assert_eq!(c.type_, "Ready");
+                    assert_eq!(c.status, "True");
+                    ```
+                  properties:
+                    lastTransitionTime:
+                      description: RFC 3339 timestamp of the last status transition.
+                      type: string
+                    message:
+                      description: Human-readable description of the condition.
+                      type: string
+                    observedGeneration:
+                      description: Generation of the CR observed when this condition was set.
+                      format: int64
+                      nullable: true
+                      type: integer
+                    reason:
+                      description: Machine-readable reason token, e.g. `"ConfigMapSynced"`.
+                      type: string
+                    status:
+                      description: '`"True"`, `"False"`, or `"Unknown"`.'
+                      type: string
+                    type:
+                      description: The condition type, e.g. `"Ready"`.
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              observedGeneration:
+                format: int64
+                nullable: true
+                type: integer
+            type: object
+        required:
+        - spec
+        title: AIAgent
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: aiagentruns.sais.cndev.nl
+spec:
+  group: sais.cndev.nl
+  names:
+    kind: AIAgentRun
+    plural: aiagentruns
+    shortNames:
+    - airun
+    singular: aiagentrun
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.agent
+      name: Agent
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.branch
+      name: Branch
+      type: string
+    - jsonPath: .status.message
+      name: Message
+      priority: 1
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for AIAgentRunSpec via `CustomResource`
+        properties:
+          spec:
+            properties:
+              agent:
+                description: The AIAgent (in this namespace).
+                type: string
+              branch:
+                description: The branch to start from, instead of the agent's repository.branch.
+                nullable: true
+                type: string
+              task:
+                description: What the agent is to do.
+                type: string
+            required:
+            - agent
+            - task
+            type: object
+          status:
+            nullable: true
+            properties:
+              branch:
+                description: The branch the result was pushed to.
+                nullable: true
+                type: string
+              changedFiles:
+                format: int64
+                nullable: true
+                type: integer
+              commit:
+                nullable: true
+                type: string
+              completionTime:
+                nullable: true
+                type: string
+              ending:
+                description: 'The harness''s ending: completed, limitReached or failed.'
+                nullable: true
+                type: string
+              job:
+                description: The run's Job (kept for the agent's ttlSecondsAfterFinished, with its logs).
+                nullable: true
+                type: string
+              message:
+                default: ''
+                description: Why it's pending, or how it ended.
+                type: string
+              phase:
+                default: Pending
+                enum:
+                - Running
+                - Succeeded
+                - Failed
+                - Pending
+                type: string
+              startTime:
+                nullable: true
+                type: string
+              steps:
+                format: int64
+                nullable: true
+                type: integer
+              summary:
+                description: The agent's summary of what it did.
+                nullable: true
+                type: string
+              tokens:
+                format: int64
+                nullable: true
+                type: integer
+            type: object
+        required:
+        - spec
+        title: AIAgentRun
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+

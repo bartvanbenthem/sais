@@ -54,7 +54,7 @@ spec:
         - name: operator
           image: ghcr.io/bartvanbenthem/sais-operator:v0.1.0
           env:
-            - {name: SAIS_CONTROLLERS, value: "platform,stacks"}
+            - {name: SAIS_CONTROLLERS, value: "platform,stacks,agents"}
             - {name: SAIS_LEADER_ELECTION_NAMESPACE, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}
             - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}
             - {name: SAIS_LOG_JSON, value: "true"}

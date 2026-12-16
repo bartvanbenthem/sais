@@ -1,0 +1,17 @@
+# Needs company knowledge: the task names the incident, not the fix. The
+# postmortem (in company-docs) says which label the query lost and what the
+# hotfix and the follow-up test were.
+apiVersion: sais.cndev.nl/v1alpha1
+kind: AIAgentRun
+metadata:
+  name: fix-autoscaler
+  namespace: demo
+spec:
+  agent: coder
+  task: |
+    Dedicated clusters on older label schemes still don't scale out: their
+    queue depth comes back empty, so the autoscaler holds at its minimum.
+    This is the Feb 2026 SEV-2 incident "Dedicated autoscaler stuck at min
+    capacity". Read its postmortem in the company knowledge base, then make
+    this repository's code do what the postmortem's mitigation and its
+    test follow-up say. All tests must pass.

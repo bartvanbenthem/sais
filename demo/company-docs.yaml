@@ -50,3 +50,5 @@ spec:
         tools: [add_document, delete_document, search, fetch]
       - name: opencode         # read-only: the company's knowledge isn't the agent's to change
         tools: [search, fetch]
+      - name: coder            # demo/agent's coding agent, read-only too
+        tools: [search, fetch]

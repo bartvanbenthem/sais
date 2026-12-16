@@ -402,8 +402,10 @@ impl Tools {
         check_not_empty("query", &input.query)?;
         check_len("query", &input.query, MAX_QUERY)?;
         let k = limit(input.limit, self.cfg.retrieval.top_k);
+        let filtered = !input.filter.is_empty();
         let Ranked { hits, warning } = self.backend.search(input.query, k, input.filter).await?;
         let results = Some(hits.len() as i64);
+        let warning = search_warning(warning, filtered, hits.len());
         Ok(Outcome { output: SearchOut { results: hits, warning }, results, id: String::new() })
     }
 
@@ -495,5 +497,28 @@ impl ServerHandler for ClientServer {
         };
         let args = request.arguments.unwrap_or_default();
         Ok(self.tools.dispatch(&self.client, tool, args).await.into())
+    }
+}
+
+/// A search's warning, and why a filtered search found nothing: an agent
+/// that guessed a metadata key otherwise reads "no documents" as the answer.
+fn search_warning(warning: String, filtered: bool, hits: usize) -> String {
+    if !filtered || hits > 0 {
+        return warning;
+    }
+    let hint = "no documents match the filter: documents may not have that metadata; search again without a filter";
+    if warning.is_empty() { hint.to_string() } else { format!("{warning}; {hint}") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_filtered_search_says_to_drop_the_filter() {
+        assert!(search_warning(String::new(), true, 0).contains("without a filter"));
+        assert_eq!(search_warning(String::new(), true, 3), "");
+        assert_eq!(search_warning(String::new(), false, 0), "");
+        assert!(search_warning("full-text only".into(), true, 0).starts_with("full-text only; "));
     }
 }
