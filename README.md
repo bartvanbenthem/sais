@@ -188,8 +188,10 @@ spec:
   own clone, and pushes branch `sais/<run>`. Limits: `harness.maxSteps`, `maxTokens`,
   `commandTimeoutSeconds`, `maxOutputBytes`, and the run's `timeoutSeconds`.
 - **Your own image** (`spec.image`): the clone, then your image in `/workspace` with `SAIS_TASK`,
-  `OPENAI_BASE_URL`/`OPENAI_API_KEY`, `MCP_URL`/`MCP_API_KEY` (the first stack of `mcp`), and with
-  `repository.push` `GIT_TOKEN` and `SAIS_PUSH_BRANCH`. Its termination message becomes the summary.
+  `SAIS_INSTRUCTIONS`, `SAIS_MODEL`, `OPENAI_BASE_URL`/`OPENAI_API_KEY`, `MCP_URL`/`MCP_API_KEY`
+  (the first stack of `mcp`), and with `repository.push` `GIT_TOKEN` and `SAIS_PUSH_BRANCH`. Its
+  termination message becomes the summary. One container: the agent's commands run next to the
+  keys and the token (see below).
 - **Isolation**: non-root containers without privileges, no service account token, a RuntimeClass
   when `sandbox.runtimeClassName` names one (gVisor, Kata), and a NetworkPolicy: nothing in; out only
   DNS, the stack's gateway, the `mcp` stacks' servers, `network.egress`, and with
@@ -199,6 +201,63 @@ spec:
   its logs (`kubectl logs job/<run> -c harness`: the transcript and the patch).
 
 See [`deploy/examples/agent.yaml`](deploy/examples/agent.yaml).
+
+### Built-in harness or an existing agent
+
+Existing coding agents (OpenCode, Aider, OpenHands, Goose, Claude Code headless, ...) run the model
+loop and the commands the model asks for in one process, next to its keys. That is fine on a
+developer's workstation. On a platform that runs agents unattended, on repositories and documents
+anyone may have written, a prompt injection is a matter of time. So SAIS has a harness of its own,
+built around one boundary: **what the model makes happen runs without credentials.**
+
+| | Built-in harness (`spec.harness`) | Your own image (`spec.image`) |
+|---|---|---|
+| Keys and git token | harness container only; the sandbox has none | in the container the agent's shell runs in |
+| A prompt injection can | change files in the workspace, run commands in the sandbox | that, and use or leak the gateway key, MCP key and git token (within `network`) |
+| The result | a patch, applied with `git apply` to a private clone (no `.git`, no symlinks), pushed as `sais/<run>` | what your image pushes |
+| Toolchain | any image with `sh` and `git` (the static binary is copied in) | your image must hold both the agent and the toolchain |
+| Limits | `maxSteps`, `maxTokens`, `commandTimeoutSeconds`, `maxOutputBytes`, `timeoutSeconds` | `timeoutSeconds` and the client's token limits at the gateway |
+| Status | ending, summary, branch, commit, changed files, steps, tokens | summary (your termination message) |
+| Agent quality | a plain loop: no context compaction, tools one at a time, a short system prompt | whatever the agent brings (planning, compaction, better edit tools) |
+| Code to audit | ~2000 lines of Rust in [`agent/`](agent/README.md) | the agent and its dependencies |
+
+Use the harness by default. Use an image when an existing agent does markedly better on your tasks,
+and the repository and the documents it reads are trusted. Then keep the git token's scope small
+(push to branches only), or set `repository.push: false` and take the patch from the log, and keep
+`network.egress` as narrow as for the harness: the NetworkPolicy, non-root, no service account token
+and the RuntimeClass apply to your image too.
+
+**Example: OpenCode as your own image**, in [`deploy/examples/opencode-agent/`](deploy/examples/opencode-agent/).
+Its [`entrypoint.sh`](deploy/examples/opencode-agent/entrypoint.sh) is the whole contract: it writes
+an OpenCode config from the environment (the stack's gateway as an OpenAI-compatible provider, the
+MCP server as a remote server), runs `opencode run` with the task, prints the patch, pushes
+`sais/<run>` with a credential helper (never with force), and writes the end of the transcript to
+`/dev/termination-log`.
+
+```sh
+docker build -t ghcr.io/<you>/sais-opencode:dev deploy/examples/opencode-agent
+docker push ghcr.io/<you>/sais-opencode:dev
+kubectl apply -f deploy/examples/opencode-agent/agent.yaml       # set spec.image first
+kubectl -n demo logs job/fix-average-opencode -c agent           # the transcript and the patch
+```
+
+```yaml
+apiVersion: sais.cndev.nl/v1alpha1
+kind: AIAgent
+metadata: {name: coder-opencode, namespace: demo}
+spec:
+  stack: dev-assistant
+  client: coder                        # the same client, keys and token limits as the harness
+  model: qwen3-vl-235b
+  mcp: [company-docs]
+  image: ghcr.io/<you>/sais-opencode:dev   # instead of harness
+  repository: {url: https://github.com/example/calc.git, credentialsSecretRef: {name: coder-git}}
+  sandbox: {cpu: "2", memory: 4Gi}
+  network: {egress: [{cidr: 140.82.112.0/20, ports: [443]}]}
+```
+
+The same contract fits other agents: replace `opencode run` with `aider --message`, `goose run`, or
+your own program.
 
 ## MCP server
 

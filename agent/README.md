@@ -12,6 +12,23 @@ it only talks to the stack inside the cluster) in five roles:
 | `run` | main container, sais-agent image | the harness: model loop, MCP tools, then the result |
 | `ping` | the sandbox's startup probe | |
 
+## Why a harness of its own
+
+Existing coding agents (OpenCode, Aider, OpenHands, ...) run on a platform too, as an `AIAgent`'s
+`image` (see [an OpenCode example](../deploy/examples/opencode-agent/)). They run the model's
+commands in the process that holds the keys. This harness splits the two: the loop and the
+credentials in one container, the model's commands in another without any. It also speaks the
+operator's contract (limits from the `AIAgent`, the outcome as the run's status), and runs in any
+tool image, since the run's pod copies the static binary in. The comparison with your own image is
+in the [main README](../README.md#built-in-harness-or-an-existing-agent).
+
+What it doesn't do, and an existing agent may:
+
+- **Context management**: every message stays in the conversation until `maxTokens`; nothing is
+  summarized or dropped, so a long task gets expensive or ends with `limitReached`.
+- **Parallel tools**: the tool calls of one step run one after the other.
+- **Planning, subagents, specialized edit tools**: one loop, four tools and the MCP tools.
+
 ## The boundary
 
 ```text

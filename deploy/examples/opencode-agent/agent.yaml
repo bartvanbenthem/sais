@@ -1,0 +1,50 @@
+# The coder of deploy/examples/agent.yaml, with OpenCode instead of the
+# built-in harness (spec.image; spec.harness is ignored). Build the image
+# from this folder first (see Dockerfile).
+#
+#   kubectl -n demo create secret generic coder-git --from-literal=token=<a token that can push branches>
+#   kubectl apply -f deploy/examples/opencode-agent/agent.yaml
+#   kubectl -n demo get aiagent,airun -o wide
+#   kubectl -n demo logs job/fix-average-opencode -c agent   # the transcript and the patch
+#
+# OpenCode's shell runs next to the gateway key, the MCP key and the git
+# token. Keep the token's scope small (push to branches, no admin), and the
+# egress as narrow as for the harness.
+apiVersion: sais.cndev.nl/v1alpha1
+kind: AIAgent
+metadata:
+  name: coder-opencode
+  namespace: demo
+spec:
+  stack: dev-assistant
+  client: coder                        # the stack's client: its keys and token limits
+  model: qwen3-vl-235b
+  instructions: |
+    Run the tests with the project's own command before you finish.
+  mcp: [company-docs]                  # OpenCode gets the first stack's MCP server
+  image: ghcr.io/<you>/sais-opencode:dev
+  repository:
+    url: https://github.com/example/calc.git
+    branch: main
+    credentialsSecretRef: {name: coder-git}
+    push: true                         # the result goes to branch sais/<run>
+  sandbox:
+    cpu: "2"
+    memory: 4Gi                        # OpenCode (Node) needs more than the harness
+    workspaceSize: 5Gi
+    # runtimeClassName: gvisor
+  network:
+    egress:
+      - {cidr: 140.82.112.0/20, ports: [443]}   # github.com, for the push
+  timeoutSeconds: 1800
+---
+apiVersion: sais.cndev.nl/v1alpha1
+kind: AIAgentRun
+metadata:
+  name: fix-average-opencode
+  namespace: demo
+spec:
+  agent: coder-opencode
+  task: |
+    The tests in test_calc.py fail. Fix calc.py so that all tests pass,
+    and keep the change small.
