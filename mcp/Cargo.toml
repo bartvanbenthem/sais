@@ -1,6 +1,6 @@
 [package]
 name = "sais-mcp"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 publish = false
 description = "The MCP server of an AIStack (sais.cndev.nl/v1alpha1): retrieval and agent memory over a Project's PostgreSQL"

@@ -22,7 +22,7 @@ use crate::error::Result;
 use crate::external::{External, PodMonitor};
 use crate::util::{Crds, sha256_hex};
 
-pub const DEFAULT_IMAGE: &str = "ghcr.io/bartvanbenthem/sais-mcp:v0.1.0";
+pub const DEFAULT_IMAGE: &str = "ghcr.io/bartvanbenthem/sais-mcp:v0.1.1";
 /// The MCP server's client of the gateway, for embeddings.
 pub const GATEWAY_CLIENT: &str = "sais-mcp";
 const HTTP_PORT: i32 = 8080;

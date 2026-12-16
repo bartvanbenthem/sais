@@ -68,23 +68,28 @@ The [OpenCode demo's setup](../opencode/README.md#setup-once) first, with `compa
 kubectl apply -f demo/dev-assistant.yaml -f demo/company-docs.yaml
 ```
 
-**2. The agents controller and the sais-agent image.** The operator from v0.1.0 has no agents
-controller. Build and push both images, then roll out the operator with the CRDs:
+**2. The agents controller.** The operator from v0.2.0 runs it by default and uses the
+`sais-agent:v0.1.0` image. Roll out the CRDs and the operator:
+
+```sh
+kubectl apply --server-side -f deploy/crds/
+kubectl apply -f deploy/operator.yaml
+```
+
+To try your own build instead, push the images and point the operator at them:
 
 ```sh
 docker build -t ghcr.io/<you>/sais-operator:dev .
 docker build -f agent/Dockerfile -t ghcr.io/<you>/sais-agent:dev .
 docker push ghcr.io/<you>/sais-operator:dev && docker push ghcr.io/<you>/sais-agent:dev
 
-kubectl apply --server-side -f deploy/crds/
 kubectl -n sais-system set image deploy/sais-operator operator=ghcr.io/<you>/sais-operator:dev
-kubectl -n sais-system set env deploy/sais-operator SAIS_CONTROLLERS=platform,stacks,agents \
-  SAIS_AGENT_IMAGE=ghcr.io/<you>/sais-agent:dev
+kubectl -n sais-system set env deploy/sais-operator SAIS_AGENT_IMAGE=ghcr.io/<you>/sais-agent:dev
 ```
 
-The cluster pulls both, so make the packages public or give the pods a pull secret. To try it
-before that, run the agents controller on your workstation instead (it still needs the sais-agent
-image in a registry the cluster can pull):
+The cluster pulls these images, so make the packages public or give the pods a pull secret. You
+can also run the agents controller on your workstation (it still needs the sais-agent image in a
+registry the cluster can pull):
 
 ```sh
 kubectl apply --server-side -f deploy/crds/

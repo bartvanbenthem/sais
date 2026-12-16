@@ -3,7 +3,7 @@
 # sais-mcp, the image every AIStack MCP server runs (DEFAULT_IMAGE in
 # operator/src/stack/mcp.rs names this tag).
 IMAGE ?= ghcr.io/bartvanbenthem/sais-mcp
-VERSION ?= v0.1.0
+VERSION ?= v0.1.1
 TEST_DATABASE_URL ?= postgres://app:test@127.0.0.1:55432/app
 
 # Lints and unit tests; the store's tests are skipped without a database

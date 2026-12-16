@@ -116,7 +116,7 @@ spec:
       securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: operator
-          image: ghcr.io/bartvanbenthem/sais-operator:v0.1.0
+          image: ghcr.io/bartvanbenthem/sais-operator:v0.2.0
           env:
             - {name: SAIS_CONTROLLERS, value: "stacks,agents"}
             - {name: SAIS_LEADER_ELECTION_NAMESPACE, valueFrom: {fieldRef: {fieldPath: metadata.namespace}}}

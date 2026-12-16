@@ -242,6 +242,62 @@ docker build -f mcp/Dockerfile -t ghcr.io/bartvanbenthem/sais-mcp:v0.1.1 .
 docker build -f agent/Dockerfile -t ghcr.io/bartvanbenthem/sais-agent:v0.1.0 .
 ```
 
+## Release
+
+Each image has its own version. [`hack/release.sh`](hack/release.sh) sets new ones in every file
+listed below and runs the checks; give only the images you release:
+
+```sh
+hack/release.sh --operator v0.3.0 --mcp v0.1.2 --agent v0.1.1           # edit files, run checks
+hack/release.sh --operator v0.3.0 --mcp v0.1.2 --agent v0.1.1 --build   # and build the images
+hack/release.sh --operator v0.3.0 --mcp v0.1.2 --agent v0.1.1 --push    # and build and push them
+```
+
+Push the images before anyone applies the manifests. When you add a file that names a version,
+add it to the table and to the script.
+
+[`hack/deploy.sh`](hack/deploy.sh) then deploys the versions this checkout names to a cluster: it
+checks the images can be pulled, applies the CRDs and the operator manifest (the one matching the
+running operator), and waits until the operator and every MCP server run the new images. Stacks
+that set `spec.mcp.image` keep theirs; AIAgentRuns that already started keep the old sais-agent.
+
+```sh
+hack/deploy.sh --context my-cluster --dry-run   # validate on the server, change nothing
+hack/deploy.sh --context my-cluster             # deploy (asks first; --yes doesn't)
+```
+
+| Image | File | What to change |
+|---|---|---|
+| sais-operator | [`operator/Cargo.toml`](operator/Cargo.toml) | `version` (without the `v`) |
+| | [`deploy/operator.yaml`](deploy/operator.yaml) | `image:` of the Deployment |
+| | [`deploy/operator-stacks-only.yaml`](deploy/operator-stacks-only.yaml) | `image:` of the Deployment |
+| | [`demo/agent/README.md`](demo/agent/README.md) | the operator version in step 2 of the setup |
+| | [`README.md`](#develop) | the `docker build` command under Develop |
+| sais-mcp | [`mcp/Cargo.toml`](mcp/Cargo.toml) | `version` (without the `v`) |
+| | [`mcp/Makefile`](mcp/Makefile) | `VERSION ?=`, the tag of `make image` |
+| | [`operator/src/stack/mcp.rs`](operator/src/stack/mcp.rs) | `DEFAULT_IMAGE`, the image a stack runs when its spec sets none |
+| | [`README.md`](#develop) | the `docker build` command under Develop |
+| sais-agent | [`agent/Cargo.toml`](agent/Cargo.toml) | `version` (without the `v`) |
+| | [`operator/src/main.rs`](operator/src/main.rs) | `DEFAULT_AGENT_IMAGE`, the image of an AIAgentRun's pod |
+| | [`agent/README.md`](agent/README.md) | the `docker build` command |
+| | [`demo/agent/README.md`](demo/agent/README.md) | the agent image in step 2 of the setup |
+| | [`README.md`](#develop) | the `docker build` command under Develop |
+
+A new sais-mcp or sais-agent default image changes the operator, so release a new sais-operator
+along with it (the script warns when you don't). To release by hand, change the files in the
+table, then check that no old tag is left:
+
+```sh
+grep -rn "sais-\(operator\|mcp\|agent\):v" --exclude-dir=target --exclude-dir=.git .
+```
+
+Then rebuild (`Cargo.lock` follows the crate versions), run the checks and push the images:
+
+```sh
+cargo build --workspace --all-targets && cargo test --workspace && cargo clippy --workspace --all-targets
+docker push ghcr.io/bartvanbenthem/sais-operator:<version>   # and sais-mcp, sais-agent
+```
+
 ## Roadmap
 
 - Backups and point-in-time restore for the database (the Barman Cloud plugin as a dependency).
